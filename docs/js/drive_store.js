@@ -87,9 +87,88 @@ export class GoogleDriveStore {
     this.clientId = this._resolveInitialClientId();
     this.accessToken = null;
     this.tokenExpiresAt = 0;
-    this.userEmail = "";
+    this.userEmail = this._loadSavedEmail();
     this.rootFolderId = null;
     this.tokenClient = null;
+    this._refreshTimer = null;
+    this._restoreSavedSession();
+  }
+
+  _loadSavedEmail() {
+    try {
+      return (localStorage.getItem(STORAGE_KEYS.userEmail) || "").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  _saveSession() {
+    try {
+      if (this.accessToken && this.tokenExpiresAt > Date.now() + 15000) {
+        localStorage.setItem(
+          STORAGE_KEYS.authSession,
+          JSON.stringify({
+            clientId: this.clientId,
+            accessToken: this.accessToken,
+            expiresAt: this.tokenExpiresAt,
+            userEmail: this.userEmail || "",
+            rootFolderId: this.rootFolderId || null,
+          })
+        );
+      }
+      if (this.userEmail) {
+        localStorage.setItem(STORAGE_KEYS.userEmail, this.userEmail);
+      }
+      localStorage.removeItem("flashnotes_gdrive_signed_out");
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  _clearSavedSession({ clearEmail = false } = {}) {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.authSession);
+      if (clearEmail) {
+        localStorage.removeItem(STORAGE_KEYS.userEmail);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  _restoreSavedSession() {
+    try {
+      if (localStorage.getItem("flashnotes_gdrive_signed_out") === "1") return;
+      const raw = localStorage.getItem(STORAGE_KEYS.authSession);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (
+        saved &&
+        saved.clientId === this.clientId &&
+        saved.accessToken &&
+        Number(saved.expiresAt) > Date.now() + 30000
+      ) {
+        this.accessToken = saved.accessToken;
+        this.tokenExpiresAt = Number(saved.expiresAt);
+        if (saved.userEmail) this.userEmail = saved.userEmail;
+        if (saved.rootFolderId) this.rootFolderId = saved.rootFolderId;
+        this._scheduleSilentRefresh();
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.authSession);
+      }
+    } catch {
+      // Ignore corrupted storage
+    }
+  }
+
+  _scheduleSilentRefresh() {
+    clearTimeout(this._refreshTimer);
+    if (!this.accessToken || !this.tokenExpiresAt) return;
+    const msUntilRefresh = Math.max(15000, this.tokenExpiresAt - Date.now() - 180000);
+    this._refreshTimer = setTimeout(() => {
+      if (document.hidden) return;
+      this.connect({ interactive: false, timeoutMs: 4500 }).catch(() => {});
+    }, msUntilRefresh);
   }
 
   _resolveInitialClientId() {
@@ -125,7 +204,7 @@ export class GoogleDriveStore {
       // Ignore storage access errors
     }
     this.tokenClient = null;
-    this.signOut({ silent: true });
+    this.signOut({ silent: true, userInitiated: false });
   }
 
   isConfigured() {
@@ -156,50 +235,130 @@ export class GoogleDriveStore {
     }
   }
 
-  async connect({ interactive = true } = {}) {
+  async trySilentConnect() {
+    if (!this.isConfigured()) return false;
+    try {
+      if (localStorage.getItem("flashnotes_gdrive_signed_out") === "1") return false;
+    } catch {
+      // Ignore
+    }
+
+    // If a valid cached token was restored from localStorage, verify it lightly and ensure root folder
+    if (this.isConnected()) {
+      try {
+        if (!this.userEmail) {
+          await this._fetchUserInfo();
+        }
+        await this.ensureRootFolder();
+        this._saveSession();
+        this.onAuthChange(this.getStatus());
+        return true;
+      } catch {
+        // Cached token was revoked or invalid; clear and fall through to silent GIS refresh
+        this.accessToken = null;
+        this.tokenExpiresAt = 0;
+        this._clearSavedSession({ clearEmail: false });
+      }
+    }
+
+    try {
+      await this.connect({ interactive: false, timeoutMs: 4500 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async connect({ interactive = true, forceSelectAccount = false, timeoutMs = 0 } = {}) {
     if (!this.isConfigured()) {
       const err = new Error("NEED_CLIENT_ID");
       err.code = "NEED_CLIENT_ID";
       throw err;
     }
-    if (this.isConnected()) {
+    if (this.isConnected() && !forceSelectAccount) {
       return this.accessToken;
     }
     await this._waitForGis();
 
     const token = await new Promise((resolve, reject) => {
-      this.tokenClient = window.google.accounts.oauth2.initTokenClient({
+      let settled = false;
+      let timer = null;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        fn(val);
+      };
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          done(reject, new Error("Googleサイレント認証がタイムアウトしました。"));
+        }, timeoutMs);
+      }
+
+      const clientOpts = {
         client_id: this.clientId,
         scope: GOOGLE_DRIVE_SCOPES,
         callback: (resp) => {
           if (resp.error) {
-            reject(new Error(`Google認証エラー: ${resp.error_description || resp.error}`));
+            done(reject, new Error(`Google認証エラー: ${resp.error_description || resp.error}`));
             return;
           }
           this.accessToken = resp.access_token;
           const ttlSec = Number(resp.expires_in || 3500);
           this.tokenExpiresAt = Date.now() + ttlSec * 1000;
-          resolve(this.accessToken);
+          done(resolve, this.accessToken);
         },
         error_callback: (err) => {
-          reject(new Error(err?.message || "Googleログインがキャンセルされました。"));
+          done(reject, new Error(err?.message || "Googleログインがキャンセルされました。"));
         },
-      });
-      this.tokenClient.requestAccessToken({ prompt: interactive ? "consent" : "" });
+      };
+      if (this.userEmail && !forceSelectAccount) {
+        clientOpts.hint = this.userEmail;
+      }
+
+      this.tokenClient = window.google.accounts.oauth2.initTokenClient(clientOpts);
+      const reqOpts = {};
+      if (!interactive) {
+        reqOpts.prompt = "none";
+      } else if (forceSelectAccount) {
+        reqOpts.prompt = "select_account";
+      } else {
+        // Empty prompt skips the consent screen whenever the user has already granted access
+        reqOpts.prompt = "";
+      }
+      if (this.userEmail && !forceSelectAccount) {
+        reqOpts.hint = this.userEmail;
+      }
+      this.tokenClient.requestAccessToken(reqOpts);
     });
 
     await this._fetchUserInfo().catch(() => {});
     await this.ensureRootFolder();
+    this._saveSession();
+    this._scheduleSilentRefresh();
     this.onAuthChange(this.getStatus());
     return token;
   }
 
-  signOut({ silent = false } = {}) {
+  signOut({ silent = false, userInitiated = true } = {}) {
+    clearTimeout(this._refreshTimer);
+    this._refreshTimer = null;
     const tok = this.accessToken;
     this.accessToken = null;
     this.tokenExpiresAt = 0;
-    this.userEmail = "";
     this.rootFolderId = null;
+    if (userInitiated) {
+      this.userEmail = "";
+      this._clearSavedSession({ clearEmail: true });
+      try {
+        localStorage.setItem("flashnotes_gdrive_signed_out", "1");
+      } catch {
+        // Ignore
+      }
+    } else {
+      this._clearSavedSession({ clearEmail: false });
+    }
     if (tok && window.google?.accounts?.oauth2?.revoke) {
       try {
         window.google.accounts.oauth2.revoke(tok, () => {});
@@ -221,7 +380,7 @@ export class GoogleDriveStore {
 
   async _authFetch(url, options = {}, retryOn401 = true) {
     if (!this.isConnected()) {
-      await this.connect({ interactive: false }).catch(async () => {
+      await this.connect({ interactive: false, timeoutMs: 4500 }).catch(async () => {
         await this.connect({ interactive: true });
       });
     }
@@ -230,7 +389,11 @@ export class GoogleDriveStore {
     const res = await fetch(url, { ...options, headers });
     if (res.status === 401 && retryOn401) {
       this.accessToken = null;
-      await this.connect({ interactive: true });
+      this.tokenExpiresAt = 0;
+      this._clearSavedSession({ clearEmail: false });
+      await this.connect({ interactive: false, timeoutMs: 4500 }).catch(async () => {
+        await this.connect({ interactive: true });
+      });
       return this._authFetch(url, options, false);
     }
     if (!res.ok) {

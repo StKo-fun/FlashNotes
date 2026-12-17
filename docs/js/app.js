@@ -1784,6 +1784,31 @@ async function initApp() {
   }
 
   updateEmptyHeroVisibility();
+
+  // Attempt silent auto-login (restores valid cached token or refreshes via GIS without consent prompt)
+  if (drive.isConfigured()) {
+    drive
+      .trySilentConnect()
+      .then((ok) => {
+        if (ok) {
+          updateDriveUiStatus();
+          return refreshDriveFoldersAndNotebooks();
+        }
+      })
+      .catch(() => {});
+  }
+
+  // Silently refresh token when returning to the tab after sleep/background
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && drive.isConfigured() && !drive.isConnected()) {
+      drive
+        .trySilentConnect()
+        .then((ok) => {
+          if (ok) updateDriveUiStatus();
+        })
+        .catch(() => {});
+    }
+  });
 }
 
 initApp();
