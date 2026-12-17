@@ -8,21 +8,23 @@
   />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>FlashNotes Studio — Note to Editable Vector SVG</title>
+  <title>FlashNotes Studio — Cloud Vector Notebook</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&family=Noto+Sans+JP:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div class="app-shell">
     <!-- Top Studio Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="btn-toggle-left" class="icon-btn" title="変換設定パネルを開閉" aria-label="変換設定パネルを開閉">
+        <button id="btn-toggle-left" class="icon-btn" title="スキャン設定パネル" aria-label="スキャン設定パネル">
           <svg viewBox="0 0 24 24" class="ico"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
         </button>
 
@@ -36,13 +38,13 @@
             </svg>
           </span>
           <div class="brand-text">
-            <h1>FlashNotes <span class="studio-tag">STUDIO</span></h1>
-            <span class="brand-sub">Sauvola + Centripetal Vectorizer</span>
+            <h1>FlashNotes <span class="studio-tag">DRIVE</span></h1>
+            <span class="brand-sub">Multi-Page Vector Studio</span>
           </div>
         </div>
 
         <div class="title-pill">
-          <svg viewBox="0 0 24 24" class="ico-xs"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+          <span id="active-folder-pill" class="folder-tag" title="現在のフォルダ">📁 未分類</span>
           <input
             id="note-title-input"
             class="note-title-input"
@@ -55,36 +57,55 @@
       </div>
 
       <div class="topbar-actions">
-        <label class="btn btn-primary file-trigger" title="写真やSVGを開く">
-          <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-          <span>画像 / SVG</span>
-          <input id="file-input" type="file" accept="image/*,.svg" hidden />
-        </label>
+        <button id="btn-drive-status" type="button" class="btn btn-cloud" title="Google Drive 連携・同期状態">
+          <span id="drive-status-dot" class="status-dot"></span>
+          <span id="drive-status-text" class="btn-label-md">Drive未接続</span>
+        </button>
 
-        <button id="btn-open-notes" class="btn btn-ghost" title="保存済みノート一覧">
-          <svg viewBox="0 0 24 24" class="ico"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          <span class="hide-sm">ノート一覧</span>
+        <button id="btn-add-images" type="button" class="btn btn-primary" title="画像を追加 / スキャン（複数選択可）">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span class="btn-label-sm">画像追加</span>
+        </button>
+        <input id="file-input" type="file" accept="image/*,.svg" multiple hidden />
+
+        <button id="btn-open-notes" type="button" class="btn btn-ghost" title="フォルダ管理・Google Drive ノート一覧">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span class="btn-label-md">ノート管理</span>
           <span id="notes-count-badge" class="badge">0</span>
         </button>
 
-        <button id="btn-save-note" class="btn btn-ghost" title="サーバーに保存 (PC⇔iPad共有)">
+        <button id="btn-save-note" type="button" class="btn btn-accent" title="Google Drive に保存">
           <svg viewBox="0 0 24 24" class="ico"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-          <span class="hide-sm">保存</span>
+          <span class="btn-label-sm">保存</span>
         </button>
 
-        <button id="btn-ipad-qr" class="btn btn-ghost" title="iPadで開くQRコード">
-          <svg viewBox="0 0 24 24" class="ico"><rect x="4" y="2" width="16" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-          <span class="hide-sm">iPad連携</span>
-        </button>
-
-        <div class="btn-group">
-          <button id="btn-download-svg" class="btn btn-accent" title="SVGファイルを書き出し">
+        <div class="dropdown-wrap" id="export-menu-wrap">
+          <button id="btn-export-menu" type="button" class="btn btn-ghost" title="書き出し・印刷・共有設定" aria-expanded="false">
             <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>SVG</span>
+            <span class="btn-label-md">書き出し</span>
+            <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <button id="btn-download-png" class="btn btn-ghost" title="高解像度PNG画像を書き出し">
-            <span>PNG</span>
-          </button>
+          <div id="export-menu" class="dropdown-menu hidden" role="menu">
+            <button type="button" id="btn-download-svg" class="menu-item" role="menuitem">
+              <span>📄 このページを SVG 保存</span>
+            </button>
+            <button type="button" id="btn-download-all-svg" class="menu-item" role="menuitem">
+              <span>📚 全ページを SVG 一括保存</span>
+            </button>
+            <button type="button" id="btn-download-png" class="menu-item" role="menuitem">
+              <span>🖼 このページを PNG 保存</span>
+            </button>
+            <button type="button" id="btn-print-pdf" class="menu-item" role="menuitem">
+              <span>🖨 全ページを印刷 / PDF保存</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button type="button" id="btn-export-svg-drive" class="menu-item" role="menuitem">
+              <span>☁ Google Drive に SVG 書き出し</span>
+            </button>
+            <button type="button" id="btn-open-drive-settings" class="menu-item" role="menuitem">
+              <span>⚙ Google Drive 連携設定・共有URL</span>
+            </button>
+          </div>
         </div>
 
         <button id="btn-theme-toggle" class="icon-btn" title="ダーク / ライトテーマ切替" aria-label="テーマ切替">
@@ -92,7 +113,7 @@
           <svg id="ico-moon" viewBox="0 0 24 24" class="ico hidden"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
 
-        <button id="btn-toggle-right" class="icon-btn" title="スタイル調整パネルを開閉" aria-label="スタイル調整パネルを開閉">
+        <button id="btn-toggle-right" class="icon-btn" title="太さ・色・位置パネル" aria-label="スタイル調整パネル">
           <svg viewBox="0 0 24 24" class="ico"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
         </button>
       </div>
@@ -100,7 +121,9 @@
 
     <!-- Main 3-Column Studio Workspace -->
     <main class="workspace">
-      <!-- Left Studio Panel: Preprocessing & Vectorization -->
+      <div id="panel-backdrop" class="panel-backdrop hidden"></div>
+
+      <!-- Left Studio Panel: Scan Settings -->
       <aside id="left-panel" class="side-panel left-panel">
         <div class="panel-header">
           <div class="panel-title-row">
@@ -113,22 +136,38 @@
         </div>
 
         <div class="panel-scroll">
-          <!-- Dropzone -->
+          <!-- Multi-Image Dropzone -->
           <div id="dropzone" class="dropzone" tabindex="0">
             <div class="dropzone-icon">
               <svg viewBox="0 0 24 24" class="ico-lg"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
             </div>
-            <p class="dropzone-title">ノート画像をドロップ / 選択</p>
-            <p class="dropzone-hint">JPG・PNG・WebP・SVG 対応</p>
+            <p class="dropzone-title">画像を選択 / ドロップ（複数可）</p>
+            <p class="dropzone-hint">JPG・PNG・WebP・SVG 対応 · 自動で複数ページ化</p>
           </div>
 
           <div id="source-preview-card" class="source-preview-card hidden">
-            <img id="source-thumb" alt="元画像プレビュー" />
-            <div class="source-meta">
-              <span id="source-filename" class="truncate">image.jpg</span>
-              <span id="convert-stats" class="stats-pill">待機中</span>
+            <div class="source-top-row">
+              <img id="source-thumb" alt="元画像プレビュー" />
+              <div class="source-meta">
+                <span id="source-filename" class="truncate">image.jpg</span>
+                <span id="convert-stats" class="stats-pill">待機中</span>
+              </div>
             </div>
-            <button id="btn-open-crop" type="button" class="btn-mini" title="ページ4隅の切り抜きを調整">4隅調整</button>
+            <div class="source-card-actions">
+              <button id="btn-open-crop" type="button" class="btn-mini">4隅トリミング</button>
+              <button id="btn-open-insert-from-panel" type="button" class="btn-mini">＋ ページ挿入</button>
+            </div>
+          </div>
+
+          <!-- Active Folder Selector -->
+          <div class="control-group">
+            <div class="row-head">
+              <label class="group-label" for="note-folder-select">保存先フォルダ (Drive)</label>
+              <button id="btn-manage-folders-inline" type="button" class="btn-mini">フォルダ管理</button>
+            </div>
+            <select id="note-folder-select" class="compact-select full-width">
+              <option value="UNFILED">FlashNotes (ルート / 未分類)</option>
+            </select>
           </div>
 
           <!-- Quality Model Preset -->
@@ -136,15 +175,15 @@
             <label class="group-label">抽出モデル精度</label>
             <div class="segmented segmented-3" id="quality-mode-group">
               <button type="button" class="seg-btn active" data-quality="high">
-                高精度
-                <small>Sauvola+滑らか</small>
+                <span>高精度</span>
+                <small>標準・小文字◎</small>
               </button>
               <button type="button" class="seg-btn" data-quality="balanced">
-                標準
+                <span>標準</span>
                 <small>高速バランス</small>
               </button>
               <button type="button" class="seg-btn" data-quality="pencil">
-                鉛筆・細線
+                <span>鉛筆・細線</span>
                 <small>薄い線も拾う</small>
               </button>
             </div>
@@ -155,12 +194,12 @@
             <label class="group-label">ベクトル化方式</label>
             <div class="segmented" id="engine-group">
               <button type="button" class="seg-btn active" data-engine="vtracer">
-                高精細ベクター
-                <small>4×超解像・文字◎</small>
+                <span>高精細ベクター</span>
+                <small>文字・数式◎</small>
               </button>
               <button type="button" class="seg-btn" data-engine="centerline">
-                単線ストローク
-                <small>太ペン図解向け</small>
+                <span>単線ストローク</span>
+                <small>図解・太さ編集</small>
               </button>
             </div>
           </div>
@@ -185,7 +224,7 @@
           <div id="mono-color-row" class="control-row hidden">
             <div class="row-head">
               <label for="opt-mono-color">単色インク色</label>
-              <input id="opt-mono-color" type="color" value="#1a1a2e" />
+              <input id="opt-mono-color" type="color" value="#111827" />
             </div>
           </div>
 
@@ -204,12 +243,11 @@
             </label>
             <label class="check-item">
               <input id="opt-remove-lines" type="checkbox" checked />
-              <span>ノート背景（罫線・綴じ目）を自動除去</span>
+              <span>ノート罫線・綴じ目を自動除去</span>
             </label>
           </div>
 
-          <!-- Collapsible Fine-Tuning Sliders -->
-          <details class="tuning-details" open>
+          <details class="tuning-details">
             <summary>詳細チューニング</summary>
             <div class="tuning-body">
               <div class="control-row">
@@ -262,45 +300,62 @@
 
               <label class="check-item">
                 <input id="opt-auto-reconvert" type="checkbox" checked />
-                <span>設定変更時に自動再変換</span>
+                <span>設定変更時にこのページを再変換</span>
               </label>
             </div>
           </details>
 
           <button id="btn-reconvert" class="btn btn-primary full-width" disabled>
             <svg viewBox="0 0 24 24" class="ico"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>この設定で再変換</span>
+            <span>このページを再変換</span>
           </button>
         </div>
       </aside>
 
-      <!-- Center: Interactive SVG Canvas & Split Comparison -->
+      <!-- Center: Interactive Multi-Page SVG Canvas & Comparison -->
       <section class="canvas-area">
-        <!-- Sub-toolbar -->
+        <!-- Responsive Multi-Page Sub-toolbar (wraps cleanly without clipping!) -->
         <div class="canvas-subbar">
-          <div class="view-tabs" id="view-tabs">
+          <!-- Multi-Page Switcher & Inserter -->
+          <div class="subbar-group page-nav-group">
+            <button id="btn-prev-page" type="button" class="icon-btn-sm" title="前のページ" disabled>
+              <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <button id="btn-open-pages" type="button" class="page-pill-btn" title="全ページ一覧・並び替え・挿入">
+              <span id="page-indicator-text">1 / 1</span>
+              <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <button id="btn-next-page" type="button" class="icon-btn-sm" title="次のページ" disabled>
+              <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+            <button id="btn-open-insert" type="button" class="btn-mini btn-mini-accent" title="任意の位置に画像や白紙ページを挿入">
+              ＋ ページ挿入
+            </button>
+          </div>
+
+          <div class="subbar-group view-tabs" id="view-tabs">
             <button type="button" class="tab-btn active" data-view="svg">SVG編集</button>
             <button type="button" class="tab-btn" data-view="split">前後比較</button>
-            <button type="button" class="tab-btn" data-view="cleaned">影除去画像</button>
+            <button type="button" class="tab-btn" data-view="cleaned">影除去後</button>
           </div>
-          <button id="btn-sub-crop" type="button" class="btn-mini hidden" title="4隅の範囲を手動調整">4隅トリミング</button>
 
-          <div class="paper-controls">
-            <label class="inline-label" for="paper-style-select">用紙</label>
-            <select id="paper-style-select" class="compact-select">
+          <div class="subbar-group paper-controls">
+            <button id="btn-sub-crop" type="button" class="btn-mini hidden" title="このページの4隅を手動調整">4隅調整</button>
+            <label class="inline-label hide-xs" for="paper-style-select">用紙</label>
+            <select id="paper-style-select" class="compact-select" aria-label="用紙スタイル">
               <option value="white">白紙</option>
               <option value="transparent">透明</option>
               <option value="lined">横罫線</option>
               <option value="grid">方眼</option>
-              <option value="dots">ドット方眼</option>
+              <option value="dots">ドット</option>
             </select>
             <label class="check-inline" title="SVG書き出し時に用紙の背景・罫線を含める">
               <input id="opt-export-paper" type="checkbox" />
-              <span>背景も出力</span>
+              <span>背景込</span>
             </label>
           </div>
 
-          <div class="zoom-controls">
+          <div class="subbar-group zoom-controls">
             <button id="btn-zoom-out" class="icon-btn-sm" title="縮小">
               <svg viewBox="0 0 24 24" class="ico-xs"><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
@@ -344,8 +399,8 @@
                   <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="9 18 15 12 9 6"/></svg>
                 </div>
               </div>
-              <span class="split-tag split-tag-left">撮影画像 (Before)</span>
-              <span class="split-tag split-tag-right">影・罫線除去 (After)</span>
+              <span class="split-tag split-tag-left">元画像 (Before)</span>
+              <span class="split-tag split-tag-right">影除去後 (After)</span>
             </div>
           </div>
 
@@ -356,24 +411,26 @@
 
           <!-- Hero Onboarding Glass Card -->
           <div id="empty-hero" class="empty-hero">
-            <div class="hero-badge">OpenCV Sauvola × VTracer × Vector Editor</div>
-            <h2>手書きノートを、編集できるベクターへ。</h2>
+            <div class="hero-badge">Google Drive 同期 · マルチページ · ベクタースキャン</div>
+            <h2>ノート写真を、編集できるクラウドSVGへ。</h2>
             <p>
-              暗い影やノート罫線を自動で消し、iPad の Apple Pencil で続きを書いたり、
-              あとから太さ・色・位置を自在に調整できる SVG に変換します。
+              複数枚のノート写真から影や罫線を自動で消し、複数ページノートとして保存。
+              後から好きなページへ画像を追加挿入したり、Google Drive でフォルダ管理できます。
             </p>
             <div class="hero-actions">
               <button id="btn-hero-upload" type="button" class="btn btn-primary">
                 <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                <span>ノート画像を選ぶ</span>
+                <span>画像を選ぶ（複数可）</span>
               </button>
               <button id="btn-hero-sample" type="button" class="btn btn-accent">
                 <svg viewBox="0 0 24 24" class="ico"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                <span>サンプルノートで試す</span>
+                <span>サンプルで試す</span>
+              </button>
+              <button id="btn-hero-drive" type="button" class="btn btn-ghost">
+                <span>☁ Driveから開く</span>
               </button>
               <button id="btn-hero-blank" type="button" class="btn btn-ghost">
-                <svg viewBox="0 0 24 24" class="ico"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>
-                <span>白紙にペンで書く</span>
+                <span>白紙で始める</span>
               </button>
             </div>
           </div>
@@ -381,7 +438,7 @@
           <!-- Processing Overlay -->
           <div id="loading-overlay" class="loading-overlay hidden">
             <div class="spinner"></div>
-            <p>影・罫線を除去して高精度ベクトル変換中...</p>
+            <p id="loading-text">影・罫線を除去して高精度ベクトル変換中...</p>
           </div>
         </div>
 
@@ -393,7 +450,7 @@
           </button>
           <button type="button" class="tool-btn" data-tool="lasso" title="投げ縄で囲んで選択">
             <svg viewBox="0 0 24 24" class="ico"><path d="M7 22a5 5 0 0 1-2-4"/><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1"/></svg>
-            <span class="tool-lbl">投げ縄</span>
+            <span class="tool-lbl">囲み</span>
           </button>
           <button type="button" class="tool-btn" data-tool="pen" title="ペンで追記">
             <span class="pen-preview-wrap">
@@ -404,11 +461,11 @@
           </button>
           <button type="button" class="tool-btn" data-tool="marker" title="蛍光マーカー">
             <svg viewBox="0 0 24 24" class="ico"><path d="M9 11l-6 6v3h9l3-3"/><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
-            <span class="tool-lbl">マーカー</span>
+            <span class="tool-lbl">蛍光</span>
           </button>
           <button type="button" class="tool-btn" data-tool="eraser" title="なぞって消去">
             <svg viewBox="0 0 24 24" class="ico"><path d="M20 20H7L3 16a2 2 0 0 1 0-2.8l9.9-9.9a2 2 0 0 1 2.8 0l5 5a2 2 0 0 1 0 2.8L11.8 20"/></svg>
-            <span class="tool-lbl">消しゴム</span>
+            <span class="tool-lbl">消去</span>
           </button>
           <button type="button" class="tool-btn" data-tool="pan" title="キャンバスを移動">
             <svg viewBox="0 0 24 24" class="ico"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.5L3.3 16a2 2 0 0 1 2.8-2.8L8 15"/></svg>
@@ -436,7 +493,7 @@
             aria-pressed="false"
           >
             <svg viewBox="0 0 24 24" class="ico"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
-            <span class="tool-lbl">Pencil専用</span>
+            <span class="tool-lbl">Pencil</span>
           </button>
         </div>
       </section>
@@ -475,7 +532,7 @@
             </div>
             <input id="insp-stroke-width" type="range" min="0.5" max="28" step="0.5" value="3.0" />
             <p id="vtracer-width-hint" class="hint-text hidden">
-              VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「ストローク線」方式が最適です。
+              VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「単線ストローク」方式が最適です。
             </p>
           </div>
 
@@ -551,48 +608,174 @@
     </main>
   </div>
 
-  <!-- Saved Notes Drawer -->
-  <div id="notes-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="保存済みノート">
+  <!-- Google Drive Folders & Notebooks Explorer Drawer -->
+  <div id="notes-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="Google Drive フォルダ・ノート管理">
     <div class="drawer-backdrop" data-close-drawer></div>
-    <div class="drawer-panel">
+    <div class="drawer-panel drawer-wide">
       <div class="drawer-head">
-        <h3>保存済みノート (PC ⇔ iPad)</h3>
+        <h3>☁ Google Drive ノート &amp; フォルダ管理</h3>
         <button id="btn-close-notes" class="icon-btn" aria-label="閉じる">
           <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <p class="drawer-desc">
-        PCで変換して保存したノートを、同じWi-Fi上のiPadから開いて続きを書けます。
-      </p>
-      <div class="drawer-actions">
-        <button id="btn-save-new-note" class="btn btn-primary full-width">＋ 現在のノートを新規保存</button>
+
+      <!-- Drive Auth Bar -->
+      <div id="drawer-auth-bar" class="drawer-auth-bar">
+        <div class="auth-info">
+          <span id="drawer-auth-label">Google Drive に接続するとクラウド保存とフォルダ整理が使えます</span>
+        </div>
+        <div class="auth-btns">
+          <button id="btn-drawer-connect" type="button" class="btn btn-primary btn-mini">Drive 接続 / ログイン</button>
+          <button id="btn-drawer-settings" type="button" class="btn btn-ghost btn-mini">⚙ 設定</button>
+        </div>
       </div>
+
+      <!-- Folder Explorer Bar -->
+      <div class="folder-toolbar">
+        <div class="folder-chips" id="folder-chips"></div>
+        <div class="folder-crud-row">
+          <input id="new-folder-name" type="text" class="compact-input" placeholder="新しいフォルダ名..." />
+          <button id="btn-create-folder" type="button" class="btn btn-primary btn-mini">＋ フォルダ作成</button>
+          <button id="btn-rename-folder" type="button" class="btn btn-ghost btn-mini" disabled>名前変更</button>
+          <button id="btn-delete-folder" type="button" class="btn btn-danger btn-mini" disabled>削除</button>
+        </div>
+      </div>
+
+      <div class="drawer-actions">
+        <button id="btn-save-new-note" type="button" class="btn btn-primary">＋ 現在のノートを新規保存</button>
+        <button id="btn-new-blank-notebook" type="button" class="btn btn-ghost">📄 新規白紙ノートを作成</button>
+        <button id="btn-refresh-drive" type="button" class="btn btn-ghost" title="Driveから最新一覧を再取得">🔄 更新</button>
+      </div>
+
       <div id="notes-list" class="notes-list"></div>
     </div>
   </div>
 
-  <!-- iPad QR Modal -->
-  <div id="qr-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="iPadで開く">
-    <div class="modal-backdrop" data-close-modal></div>
-    <div class="modal-card">
-      <div class="modal-head">
-        <h3>iPad・タブレットで続きを編集</h3>
-        <button id="btn-close-qr" class="icon-btn" aria-label="閉じる">
+  <!-- Multi-Page Manager Drawer -->
+  <div id="pages-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="ページ一覧・並べ替え・挿入">
+    <div class="drawer-backdrop" data-close-pages></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3>📄 ページ管理 (<span id="pages-drawer-count">1</span> ページ)</h3>
+        <button id="btn-close-pages" class="icon-btn" aria-label="閉じる">
           <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <div class="qr-body">
-        <div id="qr-container" class="qr-box">読み込み中...</div>
-        <div class="url-copy-row">
-          <input id="lan-url-input" type="text" readonly value="" />
-          <button id="btn-copy-url" class="btn btn-primary">コピー</button>
+      <p class="drawer-desc">
+        ページの切り替え・順番の入れ替え・任意の位置への画像/白紙ページ挿入ができます。
+      </p>
+      <div class="drawer-actions">
+        <button id="btn-pages-insert-dialog" type="button" class="btn btn-primary full-width">＋ 画像または白紙ページを挿入...</button>
+      </div>
+      <div id="pages-list" class="pages-list"></div>
+    </div>
+  </div>
+
+  <!-- Insert Page / Multi-Image Modal -->
+  <div id="insert-page-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="任意の位置へ画像・ページを挿入">
+    <div class="modal-backdrop" data-close-insert></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>画像を追加・任意の位置へ挿入</h3>
+        <button id="btn-close-insert" class="icon-btn" aria-label="閉じる">
+          <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-stack">
+        <div class="control-group">
+          <label class="group-label">挿入する位置（現在の全ページ数: <span id="insert-total-pages">1</span>）</label>
+          <div class="radio-stack" id="insert-position-options">
+            <label class="radio-card">
+              <input type="radio" name="insert-pos" value="start" />
+              <span>先頭（1ページ目の前）に挿入</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="insert-pos" value="before" />
+              <span>現在のページ（P.<span id="insert-cur-before">1</span>）の前に挿入</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="insert-pos" value="after" checked />
+              <span>現在のページ（P.<span id="insert-cur-after">1</span>）の後ろに挿入</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="insert-pos" value="end" />
+              <span>末尾（最終ページの後ろ）に追加</span>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="insert-pos" value="custom" />
+              <span>ページ番号を指定して挿入：</span>
+              <input id="insert-custom-index" type="number" min="1" max="999" value="2" class="compact-input num-input" />
+              <span>番目</span>
+            </label>
+          </div>
         </div>
+        <div class="insert-action-row">
+          <button id="btn-insert-choose-images" type="button" class="btn btn-primary full-width">
+            📷 画像を選んでスキャン挿入（複数選択可）
+          </button>
+          <button id="btn-insert-blank-page" type="button" class="btn btn-ghost full-width">
+            📄 白紙ページを挿入
+          </button>
+          <button id="btn-replace-current-note" type="button" class="btn btn-ghost full-width hidden">
+            ✨ 新しいノートとして最初から作り直す
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <input id="insert-file-input" type="file" accept="image/*,.svg" multiple hidden />
+
+  <!-- Google Drive Settings & Shareable URL Modal -->
+  <div id="drive-settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Google Drive 連携設定">
+    <div class="modal-backdrop" data-close-drive-modal></div>
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>☁ Google Drive クラウド連携設定</h3>
+        <button id="btn-close-drive-modal" class="icon-btn" aria-label="閉じる">
+          <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-stack">
+        <div id="drive-account-card" class="selection-banner">
+          <span id="drive-modal-status">未接続</span>
+          <div class="quick-select-row">
+            <button id="btn-modal-login" type="button" class="btn btn-primary btn-mini">Google アカウントで接続</button>
+            <button id="btn-modal-logout" type="button" class="btn btn-ghost btn-mini hidden">ログアウト</button>
+          </div>
+        </div>
+
+        <div class="control-row">
+          <label class="group-label" for="gdrive-client-id-input">Google OAuth クライアント ID (Web アプリケーション)</label>
+          <input
+            id="gdrive-client-id-input"
+            type="text"
+            class="compact-input full-width mono-input"
+            placeholder="例: 1234567890-xxxx.apps.googleusercontent.com"
+          />
+          <button id="btn-save-client-id" type="button" class="btn btn-primary">クライアントIDを保存して接続</button>
+        </div>
+
+        <div class="control-row">
+          <label class="group-label">許可する JavaScript 生成元（Google Cloud Console 登録用）</label>
+          <div class="url-copy-row">
+            <input id="drive-origin-input" type="text" readonly value="" />
+            <button id="btn-copy-origin" type="button" class="btn btn-ghost">コピー</button>
+          </div>
+        </div>
+
+        <div class="control-row">
+          <label class="group-label">スマホ / iPad 同期用URL（このクライアントIDを引き継いで開く）</label>
+          <div class="url-copy-row">
+            <input id="drive-share-url-input" type="text" readonly value="" />
+            <button id="btn-copy-share-url" type="button" class="btn btn-ghost">コピー</button>
+          </div>
+        </div>
+
         <ol class="qr-steps">
-          <li>PCとiPadを同じWi-Fiに接続します。</li>
-          <li>iPadのカメラで上のQRコードを読み取り、Safariで開きます。</li>
-          <li>PCで変換後に「保存」を押すと、iPad側の「ノート一覧」から開いてApple Pencilで追記できます。</li>
+          <li><a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a> で <strong>Google Drive API</strong> を有効にします。</li>
+          <li>「認証情報 → OAuth クライアント ID（ウェブ アプリケーション）」を作成し、<strong>承認済みの JavaScript 生成元</strong> に上の URL を登録します。</li>
+          <li>発行された <code>.apps.googleusercontent.com</code> のクライアント ID を貼り付けて接続すると、あなたの Google Drive 内に <code>FlashNotes</code> フォルダが作られ、ノートやフォルダをクラウド管理できます。</li>
         </ol>
-        <p class="qr-note">※接続できない場合はWindowsファイアウォールでポート8000の通信を許可してください。</p>
       </div>
     </div>
   </div>
@@ -622,7 +805,7 @@
       <div class="crop-modal-actions">
         <button id="btn-crop-auto" type="button" class="btn btn-ghost">自動検出</button>
         <button id="btn-crop-full" type="button" class="btn btn-ghost">画像全体</button>
-        <button id="btn-crop-apply" type="button" class="btn btn-primary">この範囲で変換</button>
+        <button id="btn-crop-apply" type="button" class="btn btn-primary">この範囲で再変換</button>
       </div>
     </div>
   </div>
@@ -630,6 +813,6 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="./js/app.js"></script>
 </body>
 </html>

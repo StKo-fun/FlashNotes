@@ -1,0 +1,9 @@
+{
+  "name": "FlashNotes Studio",
+  "short_name": "FlashNotes",
+  "description": "ノートの影・背景・罫線を消して高精細SVGに変換し、Google Driveでフォルダ管理・マルチページ編集できるスタジオ",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b0e14",
+  "theme_color": "#4f46e5"
+}

@@ -1,10 +1,10 @@
 /**
- * SVG serialization, import parsing, and SVG/PNG export utilities.
+ * SVG serialization, import parsing, thumbnail rendering, sample generation, and SVG/PNG/Print export.
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-function buildPaperDefsAndRect(paperStyle, width, height) {
+function buildPaperDefsAndRect(paperStyle, width, height, idPrefix = "fn") {
   if (!paperStyle || paperStyle === "transparent") {
     return null;
   }
@@ -24,9 +24,10 @@ function buildPaperDefsAndRect(paperStyle, width, height) {
     return { defs: null, group };
   }
 
+  const patId = `${idPrefix}-paper-pattern`;
   const defs = document.createElementNS(SVG_NS, "defs");
   const pattern = document.createElementNS(SVG_NS, "pattern");
-  pattern.setAttribute("id", "fn-paper-pattern");
+  pattern.setAttribute("id", patId);
   pattern.setAttribute("patternUnits", "userSpaceOnUse");
 
   if (paperStyle === "lined") {
@@ -67,7 +68,7 @@ function buildPaperDefsAndRect(paperStyle, width, height) {
   patRect.setAttribute("y", "0");
   patRect.setAttribute("width", String(width));
   patRect.setAttribute("height", String(height));
-  patRect.setAttribute("fill", "url(#fn-paper-pattern)");
+  patRect.setAttribute("fill", `url(#${patId})`);
   group.appendChild(patRect);
 
   return { defs, group };
@@ -87,7 +88,6 @@ export function serializeCleanSvg(svgEl, { includePaper = false, paperStyle = "w
     clone.setAttribute("viewBox", `0 0 ${width} ${height}`);
   }
 
-  // Strip transient editor overlays
   const overlay = clone.querySelector("#editor-overlay");
   if (overlay) {
     overlay.remove();
@@ -121,6 +121,42 @@ export function serializeCleanSvg(svgEl, { includePaper = false, paperStyle = "w
 }
 
 /**
+ * Serialize a page snapshot object ({ width, height, inkHtml, engine, paperStyle }) to SVG.
+ */
+export function serializePageToSvg(page, { includePaper = false, paperStyle = null } = {}) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  const w = Math.max(100, Math.round(page?.width || 1200));
+  const h = Math.max(100, Math.round(page?.height || 900));
+  svg.setAttribute("xmlns", SVG_NS);
+  svg.setAttribute("version", "1.1");
+  svg.setAttribute("width", String(w));
+  svg.setAttribute("height", String(h));
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+  const g = document.createElementNS(SVG_NS, "g");
+  g.setAttribute("id", "ink-layer");
+  g.setAttribute("data-engine", page?.engine || "drawn");
+  g.innerHTML = page?.inkHtml || "";
+  svg.appendChild(g);
+
+  return serializeCleanSvg(svg, {
+    includePaper,
+    paperStyle: paperStyle ?? page?.paperStyle ?? "white",
+  });
+}
+
+/**
+ * Build an inline data URL preview SVG for thumbnails in the page strip.
+ */
+export function renderPageThumbnailUrl(page) {
+  const svgStr = serializePageToSvg(page, {
+    includePaper: true,
+    paperStyle: page?.paperStyle || "white",
+  });
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+}
+
+/**
  * Parse an uploaded/saved SVG document string into { width, height, inkHtml, engine }.
  */
 export function parseImportedSvg(svgText) {
@@ -146,13 +182,12 @@ export function parseImportedSvg(svgText) {
   height = Math.max(100, Math.round(height || 900));
 
   const inkLayer = root.querySelector("#ink-layer");
-  let engine = inkLayer?.getAttribute("data-engine") || "imported";
+  const engine = inkLayer?.getAttribute("data-engine") || "imported";
 
   let inkHtml = "";
   if (inkLayer) {
     inkHtml = inkLayer.innerHTML;
   } else {
-    // Wrap loose paths/shapes from external SVGs into editable elements
     const nodes = root.querySelectorAll("path, polyline, polygon, line, circle, ellipse, rect");
     const fragments = [];
     nodes.forEach((node) => {
@@ -219,4 +254,148 @@ export async function exportPng(
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/**
+ * Open a clean print/Save-as-PDF sheet containing all pages of the current notebook.
+ */
+export function printMultiPageNotebook(title, pages, { includePaper = true } = {}) {
+  const win = window.open("", "_blank");
+  if (!win) {
+    throw new Error("ポップアップがブロックされました。ブラウザ設定で許可してください。");
+  }
+  const pageBlocks = pages
+    .map((p, idx) => {
+      const svg = serializePageToSvg(p, {
+        includePaper,
+        paperStyle: p.paperStyle || "white",
+      });
+      return `<section class="print-page" aria-label="Page ${idx + 1}">${svg}</section>`;
+    })
+    .join("\n");
+
+  const safeTitle = String(title || "FlashNotes").replace(/</g, "&lt;");
+  win.document.write(`<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<title>${safeTitle}</title>
+<style>
+  @page { margin: 8mm; }
+  body { margin: 0; background: #e2e8f0; font-family: sans-serif; }
+  .print-page {
+    background: #fff;
+    margin: 12px auto;
+    max-width: 960px;
+    box-shadow: 0 6px 24px rgba(0,0,0,.15);
+    page-break-after: always;
+    break-after: page;
+  }
+  .print-page:last-child { page-break-after: auto; break-after: auto; }
+  .print-page svg { display: block; width: 100%; height: auto; }
+  @media print {
+    body { background: #fff; }
+    .print-page { margin: 0; box-shadow: none; max-width: none; }
+  }
+</style>
+</head>
+<body>${pageBlocks}<script>window.onload=()=>{setTimeout(()=>window.print(),250);};</script></body>
+</html>`);
+  win.document.close();
+}
+
+/**
+ * Synthesize a realistic shaded notebook PNG Blob purely in the browser (works offline on GitHub Pages).
+ */
+export async function generateSampleNoteBlob() {
+  const w = 1040;
+  const h = 760;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+
+  const imgData = ctx.createImageData(w, h);
+  const d = imgData.data;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const diag = (x / w) * 0.62 + (y / h) * 0.38;
+      const shadow = 1.0 - 0.52 * (1.0 / (1.0 + Math.exp(-10.0 * (diag - 0.48))));
+      const idx = (y * w + x) * 4;
+      d[idx] = Math.round(244 * shadow);
+      d[idx + 1] = Math.round(236 * shadow);
+      d[idx + 2] = Math.round(222 * shadow);
+      d[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  // Faint notebook ruled lines (using globalAlpha to blend over curved lighting)
+  ctx.strokeStyle = "rgba(110, 122, 132, 0.32)";
+  ctx.lineWidth = 1.6;
+  for (let y = 84; y < h - 36; y += 52) {
+    ctx.beginPath();
+    ctx.moveTo(36, y);
+    ctx.lineTo(w - 36, y);
+    ctx.stroke();
+  }
+
+  // Dark pen handwriting + math diagram
+  ctx.strokeStyle = "rgba(22, 24, 30, 0.92)";
+  ctx.fillStyle = "rgba(22, 24, 30, 0.92)";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.font = "bold 40px sans-serif";
+  ctx.fillText("Vector Note #01", 120, 130);
+  ctx.beginPath();
+  ctx.moveTo(120, 145);
+  ctx.lineTo(440, 145);
+  ctx.stroke();
+
+  // Sine wave
+  ctx.beginPath();
+  for (let i = 0; i <= 32; i++) {
+    const px = 120 + i * 11;
+    const py = 240 - Math.sin(i * 0.42) * 34;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+
+  // Blue axes & parabola
+  ctx.strokeStyle = "rgba(32, 92, 210, 0.92)";
+  ctx.fillStyle = "rgba(32, 92, 210, 0.92)";
+  ctx.beginPath();
+  ctx.moveTo(570, 440);
+  ctx.lineTo(920, 440);
+  ctx.moveTo(610, 490);
+  ctx.lineTo(610, 190);
+  ctx.stroke();
+  ctx.beginPath();
+  for (let t = 0; t <= 18; t++) {
+    const px = 620 + t * 14;
+    const py = 428 - t * t * 0.65;
+    if (t === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+  ctx.font = "bold 30px sans-serif";
+  ctx.fillText("y = x^2", 740, 235);
+
+  // Red box + circle
+  ctx.strokeStyle = "rgba(210, 38, 42, 0.92)";
+  ctx.fillStyle = "rgba(210, 38, 42, 0.92)";
+  ctx.strokeRect(130, 440, 340, 175);
+  ctx.fillText("Check Point!", 175, 515);
+  ctx.beginPath();
+  ctx.arc(760, 595, 58, 0, Math.PI * 2);
+  ctx.stroke();
+
+  return await new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error("サンプル画像生成に失敗しました"))),
+      "image/png"
+    );
+  });
 }

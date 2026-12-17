@@ -38,9 +38,9 @@ from app.schemas import (
     ServerInfoResponse,
 )
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "docs"
 
-app = FastAPI(title="FlashNotes", version="0.3.0")
+app = FastAPI(title="FlashNotes", version="0.4.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -330,3 +330,6 @@ async def api_delete_note(note_id: str) -> dict[str, str]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except storage.NoteNotFoundError as exc:
         raise HTTPException(status_code=404, detail="ノートが見つかりません。") from exc
+
+
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="frontend")

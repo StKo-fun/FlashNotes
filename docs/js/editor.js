@@ -1,8 +1,8 @@
 /**
- * Interactive iPad/Apple Pencil-ready SVG Vector Editor.
+ * Interactive iPad/Apple Pencil-ready SVG Vector Editor with multi-page snapshot support.
  * Supports freehand pen/marker drawing, lasso/marquee/tap selection,
  * move/scale/rotate via DOMMatrix, stroke width/color/opacity editing,
- * eraser, pinch-zoom & pan, palm rejection, and 50-step Undo/Redo.
+ * eraser, pinch-zoom & pan, palm rejection, and 50-step Undo/Redo per page.
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -204,7 +204,7 @@ export class VectorEditor {
     this.svgEl.setAttribute("viewBox", `0 0 ${width} ${height}`);
   }
 
-  loadInkContent({ width, height, inkHtml, engine = "centerline", resetZoom = true }) {
+  loadInkContent({ width, height, inkHtml, engine = "drawn", resetZoom = true }) {
     this.setDimensions(width, height);
     this.inkLayer.setAttribute("data-engine", engine);
     this.inkLayer.innerHTML = inkHtml;
@@ -218,8 +218,44 @@ export class VectorEditor {
     this.onContentChange();
   }
 
+  getPageSnapshot() {
+    return {
+      width: this.width,
+      height: this.height,
+      inkHtml: this.inkLayer.innerHTML,
+      engine: this.inkLayer.getAttribute("data-engine") || "drawn",
+      history: [...this.history],
+      historyIdx: this.historyIdx,
+    };
+  }
+
+  loadPageSnapshot(snapshot, { resetZoom = true } = {}) {
+    if (!snapshot) return;
+    this.setDimensions(snapshot.width || 1200, snapshot.height || 900);
+    this.inkLayer.setAttribute("data-engine", snapshot.engine || "drawn");
+    this.inkLayer.innerHTML = snapshot.inkHtml || "";
+    this.selected.clear();
+    this._renderOverlay();
+    if (Array.isArray(snapshot.history) && snapshot.history.length > 0) {
+      this.history = [...snapshot.history];
+      this.historyIdx = Math.max(0, Math.min(snapshot.historyIdx ?? 0, this.history.length - 1));
+    } else {
+      this.history = [this.inkLayer.innerHTML];
+      this.historyIdx = 0;
+    }
+    this.onHistoryChange(this.canUndo(), this.canRedo());
+    if (resetZoom) {
+      this.fitToScreen();
+    }
+    this._emitSelection();
+  }
+
   getInkPaths() {
     return Array.from(this.inkLayer.querySelectorAll("path, polyline, polygon, line, circle, ellipse, rect"));
+  }
+
+  getPathCount() {
+    return this.getInkPaths().length;
   }
 
   hasContent() {
@@ -249,13 +285,14 @@ export class VectorEditor {
 
   fitToScreen() {
     const rect = this.stageEl.getBoundingClientRect();
-    const pad = 40;
-    const availW = Math.max(120, rect.width - pad * 2);
-    const availH = Math.max(120, rect.height - pad * 2);
+    const padX = rect.width < 640 ? 16 : 36;
+    const padY = rect.height < 640 ? 20 : 36;
+    const availW = Math.max(120, rect.width - padX * 2);
+    const availH = Math.max(120, rect.height - padY * 2 - 44);
     const scale = Math.min(availW / this.width, availH / this.height, 1.25);
-    this.zoom = Math.max(0.15, scale);
+    this.zoom = Math.max(0.12, scale);
     this.panX = (rect.width - this.width * this.zoom) / 2;
-    this.panY = Math.max(16, (rect.height - this.height * this.zoom) / 2 - 14);
+    this.panY = Math.max(14, (rect.height - 52 - this.height * this.zoom) / 2);
     this.applyTransform();
     this._renderOverlay();
   }
@@ -508,7 +545,6 @@ export class VectorEditor {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
 
-    // Two-finger pinch zoom & pan
     if (this.activePointers.size === 2) {
       this._finalizeDragGroup(false);
       this.interaction = null;
@@ -531,7 +567,6 @@ export class VectorEditor {
 
     if (this.activePointers.size > 2) return;
 
-    // Palm rejection or explicit Pan mode
     const isDrawingOrErasingTool = ["pen", "marker", "eraser"].includes(this.tool);
     if (
       this.tool === "pan" ||
@@ -567,14 +602,15 @@ export class VectorEditor {
       return;
     }
 
-    // Select tool: check handles first, then ink elements, else marquee
     const handleRole = e.target?.getAttribute?.("data-handle");
     if (handleRole && this.selected.size > 0) {
       this._startHandleTransform(handleRole, svgPt);
       return;
     }
 
-    const hitEl = e.target?.closest?.("#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect");
+    const hitEl = e.target?.closest?.(
+      "#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect"
+    );
     if (hitEl) {
       if (e.shiftKey) {
         if (this.selected.has(hitEl)) this.selected.delete(hitEl);
@@ -592,7 +628,6 @@ export class VectorEditor {
       return;
     }
 
-    // Click inside selection bounding box moves all selected
     const box = this._computeSelectionBBox();
     if (
       box &&
@@ -605,7 +640,6 @@ export class VectorEditor {
       return;
     }
 
-    // Marquee selection
     if (!e.shiftKey) {
       this.selected.clear();
       this._emitSelection();
@@ -862,7 +896,6 @@ export class VectorEditor {
     const dragGroup = document.createElementNS(SVG_NS, "g");
     dragGroup.setAttribute("id", "active-drag-group");
 
-    // Preserve DOM order so z-order restores cleanly
     const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
     const items = ordered.map((el) => ({
       el,
@@ -942,7 +975,6 @@ export class VectorEditor {
       return;
     }
 
-    // Opposite corner serves as scale anchor
     const anchors = {
       nw: { x: box.x + box.width, y: box.y + box.height },
       ne: { x: box.x, y: box.y + box.height },
@@ -1042,7 +1074,6 @@ export class VectorEditor {
     rect.setAttribute("pointer-events", "none");
     this.overlayLayer.appendChild(rect);
 
-    // Rotation stem & handle
     const topCx = box.x + box.width / 2;
     const rotY = box.y - 22 * invScale;
     const stem = document.createElementNS(SVG_NS, "line");
@@ -1066,7 +1097,6 @@ export class VectorEditor {
     rotHandle.style.cursor = "grab";
     this.overlayLayer.appendChild(rotHandle);
 
-    // 4 Corner scale handles
     const corners = [
       ["nw", box.x, box.y, "nwse-resize"],
       ["ne", box.x + box.width, box.y, "nesw-resize"],

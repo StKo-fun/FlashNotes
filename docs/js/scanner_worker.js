@@ -1,0 +1,2302 @@
+/**
+ * FlashNotes Studio — 100% Client-Side High-Precision Scan & Vectorization Web Worker.
+ * Implements bright-sheet quad detection, 8-DOF homography warp, multi-scale illumination
+ * normalization, projection-profile deskew, curved-safe ruled-line suppression,
+ * adaptive contrast + sharp-ridge faint-pencil hysteresis, LAB hue-angle clustering,
+ * compound evenodd Taubin/Catmull-Rom contour vectorization, and Zhang-Suen centerline mode.
+ */
+
+/* ---------------- Utility & Color Helpers ---------------- */
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function rgbToHex(r, g, b) {
+  const h = (n) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, "0");
+  return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+function hexToRgb(hex) {
+  const c = String(hex || "#111827").trim().replace(/^#/, "");
+  const full = c.length === 3 ? c.split("").map((ch) => ch + ch).join("") : c;
+  if (full.length !== 6) return [17, 24, 39];
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return [17, 24, 39];
+  return [r, g, b];
+}
+
+function escapeXml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function fmtNum(v) {
+  if (Math.abs(v) < 1e-6) return "0";
+  const r = Math.round(v * 100) / 100;
+  return Number.isInteger(r) ? String(r) : String(r);
+}
+
+/* ---------------- Fast Image Processing Primitives ---------------- */
+
+function rgbaToGrayFloat(rgba, w, h) {
+  const out = new Float32Array(w * h);
+  for (let i = 0, p = 0; i < out.length; i++, p += 4) {
+    out[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+  }
+  return out;
+}
+
+function rgbBytesToLabAb(rgba, w, h) {
+  const n = w * h;
+  const da = new Float32Array(n);
+  const db = new Float32Array(n);
+  const chroma = new Float32Array(n);
+  // Accurate sRGB -> CIE LAB (a*-128, b*-128) via LUT + fast pow(1/3)
+  const linLut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const s = i / 255.0;
+    linLut[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  }
+  const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = linLut[rgba[p]];
+    const g = linLut[rgba[p + 1]];
+    const b = linLut[rgba[p + 2]];
+    const x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
+    const y = 0.2126729 * r + 0.7151522 * g + 0.072175 * b;
+    const z = (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883;
+    const fx = f(x);
+    const fy = f(y);
+    const fz = f(z);
+    // Match OpenCV uint8 LAB scaling (* 1.0 around 128)
+    const aVal = 500 * (fx - fy);
+    const bVal = 200 * (fy - fz);
+    da[i] = aVal;
+    db[i] = bVal;
+    chroma[i] = Math.hypot(aVal, bVal);
+  }
+  return { da, db, chroma };
+}
+
+function resizeAreaRGBA(rgba, w, h, newW, newH) {
+  if (w === newW && h === newH) return new Uint8ClampedArray(rgba);
+  const out = new Uint8ClampedArray(newW * newH * 4);
+  const scaleX = w / newW;
+  const scaleY = h / newH;
+  for (let y = 0; y < newH; y++) {
+    const sy0 = Math.floor(y * scaleY);
+    const sy1 = Math.min(h, Math.max(sy0 + 1, Math.ceil((y + 1) * scaleY)));
+    for (let x = 0; x < newW; x++) {
+      const sx0 = Math.floor(x * scaleX);
+      const sx1 = Math.min(w, Math.max(sx0 + 1, Math.ceil((x + 1) * scaleX)));
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let cnt = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        let rowOff = (sy * w + sx0) * 4;
+        for (let sx = sx0; sx < sx1; sx++) {
+          sr += rgba[rowOff];
+          sg += rgba[rowOff + 1];
+          sb += rgba[rowOff + 2];
+          rowOff += 4;
+          cnt++;
+        }
+      }
+      const dOff = (y * newW + x) * 4;
+      out[dOff] = Math.round(sr / cnt);
+      out[dOff + 1] = Math.round(sg / cnt);
+      out[dOff + 2] = Math.round(sb / cnt);
+      out[dOff + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function resizeAreaUint8Mask(mask, w, h, newW, newH, thresh = 85) {
+  const out = new Uint8Array(newW * newH);
+  const sxStep = w / newW;
+  const syStep = h / newH;
+  for (let y = 0; y < newH; y++) {
+    const y0 = Math.floor(y * syStep);
+    const y1 = Math.min(h, Math.max(y0 + 1, Math.ceil((y + 1) * syStep)));
+    for (let x = 0; x < newW; x++) {
+      const x0 = Math.floor(x * sxStep);
+      const x1 = Math.min(w, Math.max(x0 + 1, Math.ceil((x + 1) * sxStep)));
+      let sum = 0;
+      let cnt = 0;
+      for (let sy = y0; sy < y1; sy++) {
+        const row = sy * w;
+        for (let sx = x0; sx < x1; sx++) {
+          sum += mask[row + sx];
+          cnt++;
+        }
+      }
+      out[y * newW + x] = sum / cnt >= thresh ? 255 : 0;
+    }
+  }
+  return out;
+}
+
+function resizeLinearFloat(src, w, h, newW, newH) {
+  if (w === newW && h === newH) return new Float32Array(src);
+  const out = new Float32Array(newW * newH);
+  const xr = w / newW;
+  const yr = h / newH;
+  for (let y = 0; y < newH; y++) {
+    const sy = Math.min(h - 1, Math.max(0, (y + 0.5) * yr - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const wy = sy - y0;
+    for (let x = 0; x < newW; x++) {
+      const sx = Math.min(w - 1, Math.max(0, (x + 0.5) * xr - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(w - 1, x0 + 1);
+      const wx = sx - x0;
+      const v00 = src[y0 * w + x0];
+      const v10 = src[y0 * w + x1];
+      const v01 = src[y1 * w + x0];
+      const v11 = src[y1 * w + x1];
+      const a = v00 + (v10 - v00) * wx;
+      const b = v01 + (v11 - v01) * wx;
+      out[y * newW + x] = a + (b - a) * wy;
+    }
+  }
+  return out;
+}
+
+function cubicWeight(x) {
+  const ax = Math.abs(x);
+  const a = -0.5;
+  if (ax <= 1) return (a + 2) * ax * ax * ax - (a + 3) * ax * ax + 1;
+  if (ax < 2) return a * ax * ax * ax - 5 * a * ax * ax + 8 * a * ax - 4 * a;
+  return 0;
+}
+
+function resizeBicubicFloat(src, w, h, newW, newH) {
+  if (w === newW && h === newH) return new Float32Array(src);
+  const tmp = new Float32Array(h * newW);
+  const xRatio = w / newW;
+  const ix0 = new Int32Array(newW);
+  const wx = new Float32Array(newW * 4);
+  for (let x = 0; x < newW; x++) {
+    const sx = (x + 0.5) * xRatio - 0.5;
+    const base = Math.floor(sx);
+    ix0[x] = base;
+    for (let k = 0; k < 4; k++) {
+      wx[x * 4 + k] = cubicWeight(sx - (base + k - 1));
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const outRow = y * newW;
+    for (let x = 0; x < newW; x++) {
+      const b = ix0[x];
+      const i0 = clamp(b - 1, 0, w - 1);
+      const i1 = clamp(b, 0, w - 1);
+      const i2 = clamp(b + 1, 0, w - 1);
+      const i3 = clamp(b + 2, 0, w - 1);
+      const off = x * 4;
+      tmp[outRow + x] =
+        src[row + i0] * wx[off] +
+        src[row + i1] * wx[off + 1] +
+        src[row + i2] * wx[off + 2] +
+        src[row + i3] * wx[off + 3];
+    }
+  }
+
+  const out = new Float32Array(newW * newH);
+  const yRatio = h / newH;
+  for (let y = 0; y < newH; y++) {
+    const sy = (y + 0.5) * yRatio - 0.5;
+    const b = Math.floor(sy);
+    const wy0 = cubicWeight(sy - (b - 1));
+    const wy1 = cubicWeight(sy - b);
+    const wy2 = cubicWeight(sy - (b + 1));
+    const wy3 = cubicWeight(sy - (b + 2));
+    const r0 = clamp(b - 1, 0, h - 1) * newW;
+    const r1 = clamp(b, 0, h - 1) * newW;
+    const r2 = clamp(b + 1, 0, h - 1) * newW;
+    const r3 = clamp(b + 2, 0, h - 1) * newW;
+    const dstRow = y * newW;
+    for (let x = 0; x < newW; x++) {
+      out[dstRow + x] = clamp(
+        tmp[r0 + x] * wy0 + tmp[r1 + x] * wy1 + tmp[r2 + x] * wy2 + tmp[r3 + x] * wy3,
+        0,
+        255
+      );
+    }
+  }
+  return out;
+}
+
+/* Separable box blur and iterated-box Gaussian approximation */
+
+function boxBlurH(src, dst, w, h, rad) {
+  if (rad <= 0) {
+    dst.set(src);
+    return;
+  }
+  const win = 2 * rad + 1;
+  const inv = 1.0 / win;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sum = src[row] * rad;
+    for (let x = 0; x <= rad; x++) {
+      sum += src[row + Math.min(x, w - 1)];
+    }
+    for (let x = 0; x < w; x++) {
+      dst[row + x] = sum * inv;
+      const addIdx = Math.min(w - 1, x + rad + 1);
+      const subIdx = Math.max(0, x - rad);
+      sum += src[row + addIdx] - src[row + subIdx];
+    }
+  }
+}
+
+function boxBlurV(src, dst, w, h, rad) {
+  if (rad <= 0) {
+    dst.set(src);
+    return;
+  }
+  const win = 2 * rad + 1;
+  const inv = 1.0 / win;
+  for (let x = 0; x < w; x++) {
+    let sum = src[x] * rad;
+    for (let y = 0; y <= rad; y++) {
+      sum += src[Math.min(y, h - 1) * w + x];
+    }
+    for (let y = 0; y < h; y++) {
+      dst[y * w + x] = sum * inv;
+      const addY = Math.min(h - 1, y + rad + 1);
+      const subY = Math.max(0, y - rad);
+      sum += src[addY * w + x] - src[subY * w + x];
+    }
+  }
+}
+
+function boxesForGauss(sigma, nPasses = 3) {
+  const wIdeal = Math.sqrt((12 * sigma * sigma) / nPasses + 1);
+  let wl = Math.floor(wIdeal);
+  if (wl % 2 === 0) wl--;
+  const wu = wl + 2;
+  const mIdeal =
+    (12 * sigma * sigma - nPasses * wl * wl - 4 * nPasses * wl - 3 * nPasses) /
+    (-4 * wl - 4);
+  const m = Math.round(mIdeal);
+  const sizes = [];
+  for (let i = 0; i < nPasses; i++) {
+    sizes.push(i < m ? wl : wu);
+  }
+  return sizes.map((sz) => Math.max(0, Math.floor((sz - 1) / 2)));
+}
+
+function gaussianBlurFloat(src, w, h, sigma) {
+  if (sigma <= 0.15) return new Float32Array(src);
+  // For tiny sigmas <= 1.2, exact separable 1D kernel is both fast and exact
+  if (sigma <= 1.35) {
+    const rad = Math.max(1, Math.ceil(sigma * 2.5));
+    const kernel = new Float32Array(rad * 2 + 1);
+    let ksum = 0;
+    const inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    for (let i = -rad; i <= rad; i++) {
+      const v = Math.exp(-i * i * inv2s2);
+      kernel[i + rad] = v;
+      ksum += v;
+    }
+    for (let i = 0; i < kernel.length; i++) kernel[i] /= ksum;
+    const tmp = new Float32Array(w * h);
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let acc = 0;
+        for (let k = -rad; k <= rad; k++) {
+          acc += src[row + clamp(x + k, 0, w - 1)] * kernel[k + rad];
+        }
+        tmp[row + x] = acc;
+      }
+    }
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let acc = 0;
+        for (let k = -rad; k <= rad; k++) {
+          acc += tmp[clamp(y + k, 0, h - 1) * w + x] * kernel[k + rad];
+        }
+        out[row + x] = acc;
+      }
+    }
+    return out;
+  }
+
+  const radii = boxesForGauss(sigma, 3);
+  let cur = new Float32Array(src);
+  let tmp = new Float32Array(w * h);
+  for (const r of radii) {
+    if (r <= 0) continue;
+    boxBlurH(cur, tmp, w, h, r);
+    boxBlurV(tmp, cur, w, h, r);
+  }
+  return cur;
+}
+
+/* O(1) Sliding-Window 1D Min/Max Morphology (Deque) */
+
+function morph1DH(src, dst, w, h, rad, isMax) {
+  if (rad <= 0) {
+    dst.set(src);
+    return;
+  }
+  const win = 2 * rad + 1;
+  const dq = new Int32Array(w + rad * 2 + 2);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let head = 0;
+    let tail = 0;
+    for (let x = 0; x < w + rad; x++) {
+      const idx = clamp(x, 0, w - 1);
+      const val = src[row + idx];
+      if (isMax) {
+        while (tail > head && src[row + clamp(dq[tail - 1], 0, w - 1)] <= val) tail--;
+      } else {
+        while (tail > head && src[row + clamp(dq[tail - 1], 0, w - 1)] >= val) tail--;
+      }
+      dq[tail++] = x;
+      if (dq[head] <= x - win) head++;
+      if (x >= rad) {
+        dst[row + x - rad] = src[row + clamp(dq[head], 0, w - 1)];
+      }
+    }
+  }
+}
+
+function morph1DV(src, dst, w, h, rad, isMax) {
+  if (rad <= 0) {
+    dst.set(src);
+    return;
+  }
+  const win = 2 * rad + 1;
+  const dq = new Int32Array(h + rad * 2 + 2);
+  for (let x = 0; x < w; x++) {
+    let head = 0;
+    let tail = 0;
+    for (let y = 0; y < h + rad; y++) {
+      const idx = clamp(y, 0, h - 1);
+      const val = src[idx * w + x];
+      if (isMax) {
+        while (tail > head && src[clamp(dq[tail - 1], 0, h - 1) * w + x] <= val) tail--;
+      } else {
+        while (tail > head && src[clamp(dq[tail - 1], 0, h - 1) * w + x] >= val) tail--;
+      }
+      dq[tail++] = y;
+      if (dq[head] <= y - win) head++;
+      if (y >= rad) {
+        dst[(y - rad) * w + x] = src[clamp(dq[head], 0, h - 1) * w + x];
+      }
+    }
+  }
+}
+
+function morphRectU8(src, w, h, rx, ry, isDilate) {
+  const tmp = new Uint8Array(w * h);
+  const dst = new Uint8Array(w * h);
+  morph1DH(src, tmp, w, h, rx, isDilate);
+  morph1DV(tmp, dst, w, h, ry, isDilate);
+  return dst;
+}
+
+function morphCloseRectU8(src, w, h, rx, ry) {
+  const d = morphRectU8(src, w, h, rx, ry, true);
+  return morphRectU8(d, w, h, rx, ry, false);
+}
+
+function morphOpenRectU8(src, w, h, rx, ry) {
+  const e = morphRectU8(src, w, h, rx, ry, false);
+  return morphRectU8(e, w, h, rx, ry, true);
+}
+
+function morphCloseFloat(src, w, h, rx, ry) {
+  const tmp = new Float32Array(w * h);
+  const dil = new Float32Array(w * h);
+  morph1DH(src, tmp, w, h, rx, true);
+  morph1DV(tmp, dil, w, h, ry, true);
+  morph1DH(dil, tmp, w, h, rx, false);
+  morph1DV(tmp, dil, w, h, ry, false);
+  return dil;
+}
+
+/* Connected Components (Iterative Disjoint-Set over Scanlines) */
+
+function connectedComponentsWithStats(mask, w, h) {
+  const n = w * h;
+  const labels = new Int32Array(n);
+  const parent = [0];
+  let nextLabel = 1;
+
+  const find = (a) => {
+    let r = a;
+    while (parent[r] !== r) r = parent[r];
+    let c = a;
+    while (c !== r) {
+      const nxt = parent[c];
+      parent[c] = r;
+      c = nxt;
+    }
+    return r;
+  };
+  const unite = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra === rb) return ra;
+    if (ra < rb) {
+      parent[rb] = ra;
+      return ra;
+    }
+    parent[ra] = rb;
+    return rb;
+  };
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      if (mask[row + x] === 0) continue;
+      let lbl = 0;
+      if (x > 0 && labels[row + x - 1] > 0) lbl = labels[row + x - 1];
+      if (y > 0) {
+        const up = row - w + x;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          const nl = labels[up + dx];
+          if (nl > 0) {
+            lbl = lbl === 0 ? nl : unite(lbl, nl);
+          }
+        }
+      }
+      if (lbl === 0) {
+        lbl = nextLabel++;
+        parent.push(lbl);
+      }
+      labels[row + x] = lbl;
+    }
+  }
+
+  const remap = new Int32Array(nextLabel);
+  let numLabels = 1;
+  for (let i = 1; i < nextLabel; i++) {
+    if (find(i) === i) {
+      remap[i] = numLabels++;
+    }
+  }
+  for (let i = 1; i < nextLabel; i++) {
+    remap[i] = remap[find(i)];
+  }
+
+  const areas = new Int32Array(numLabels);
+  const minX = new Int32Array(numLabels).fill(w);
+  const minY = new Int32Array(numLabels).fill(h);
+  const maxX = new Int32Array(numLabels).fill(0);
+  const maxY = new Int32Array(numLabels).fill(0);
+  const sumX = new Float64Array(numLabels);
+  const sumY = new Float64Array(numLabels);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const raw = labels[row + x];
+      if (raw === 0) continue;
+      const cid = remap[raw];
+      labels[row + x] = cid;
+      areas[cid]++;
+      if (x < minX[cid]) minX[cid] = x;
+      if (x > maxX[cid]) maxX[cid] = x;
+      if (y < minY[cid]) minY[cid] = y;
+      if (y > maxY[cid]) maxY[cid] = y;
+      sumX[cid] += x;
+      sumY[cid] += y;
+    }
+  }
+
+  return { numLabels, labels, areas, minX, minY, maxX, maxY, sumX, sumY };
+}
+
+/* ---------------- Page Quad Detection & Homography Warp ---------------- */
+
+function orderQuadPoints(pts) {
+  const rect = [[0, 0], [0, 0], [0, 0], [0, 0]];
+  let minSum = Infinity;
+  let maxSum = -Infinity;
+  let minDiff = Infinity;
+  let maxDiff = -Infinity;
+  for (const pt of pts) {
+    const s = pt[0] + pt[1];
+    const d = pt[0] - pt[1];
+    if (s < minSum) { minSum = s; rect[0] = pt; }
+    if (s > maxSum) { maxSum = s; rect[2] = pt; }
+    if (d > maxDiff) { maxDiff = d; rect[1] = pt; }
+    if (d < minDiff) { minDiff = d; rect[3] = pt; }
+  }
+  // Ensure distinct vertices fallback cleanly
+  return rect.map((p) => [p[0], p[1]]);
+}
+
+function otsuThreshold(grayFloat, len) {
+  const hist = new Int32Array(256);
+  for (let i = 0; i < len; i++) {
+    hist[clamp(Math.round(grayFloat[i]), 0, 255)]++;
+  }
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sumB = 0;
+  let wB = 0;
+  let maxVar = -1;
+  let bestT = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = len - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const varBetween = wB * wF * (mB - mF) * (mB - mF);
+    if (varBetween > maxVar) {
+      maxVar = varBetween;
+      bestT = t;
+    }
+  }
+  return bestT;
+}
+
+function convexHull2D(points) {
+  if (points.length <= 3) return points;
+  const pts = points.slice().sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+function rdpClosed(pts, eps) {
+  if (pts.length <= 4) return pts;
+  const perpDist = (p, a, b) => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return Math.hypot(p[0] - a[0], p[1] - a[1]);
+    return Math.abs(dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]) / len;
+  };
+  const rdpOpen = (arr) => {
+    if (arr.length <= 2) return arr;
+    let maxD = -1;
+    let idx = 0;
+    const first = arr[0];
+    const last = arr[arr.length - 1];
+    for (let i = 1; i < arr.length - 1; i++) {
+      const d = perpDist(arr[i], first, last);
+      if (d > maxD) { maxD = d; idx = i; }
+    }
+    if (maxD > eps) {
+      const l = rdpOpen(arr.slice(0, idx + 1));
+      const r = rdpOpen(arr.slice(idx));
+      return l.slice(0, -1).concat(r);
+    }
+    return [first, last];
+  };
+  // Split at farthest point pair for stable closed-polygon RDP
+  let splitIdx = 0;
+  let maxDist = -1;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i][0] - pts[0][0], pts[i][1] - pts[0][1]);
+    if (d > maxDist) { maxDist = d; splitIdx = i; }
+  }
+  const h1 = rdpOpen(pts.slice(0, splitIdx + 1));
+  const h2 = rdpOpen(pts.slice(splitIdx).concat([pts[0]]));
+  return h1.slice(0, -1).concat(h2.slice(0, -1));
+}
+
+function detectPageCornersRGBA(rgba, w, h) {
+  const full = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  if (Math.min(w, h) < 60) return { corners: full, detected: false };
+
+  // Downsample to <= 600px for instant corner detection
+  const maxD = Math.max(w, h);
+  const ds = maxD > 600 ? 600 / maxD : 1.0;
+  const dw = Math.max(40, Math.round(w * ds));
+  const dh = Math.max(40, Math.round(h * ds));
+  const smallRgba = ds < 1 ? resizeAreaRGBA(rgba, w, h, dw, dh) : rgba;
+  const gray = rgbaToGrayFloat(smallRgba, dw, dh);
+  const blur = gaussianBlurFloat(gray, dw, dh, 2.2);
+  const tOtsu = otsuThreshold(blur, dw * dh);
+
+  let darkCnt = 0;
+  const darkLimit = Math.min(115, tOtsu);
+  const mask = new Uint8Array(dw * dh);
+  for (let i = 0; i < dw * dh; i++) {
+    if (gray[i] < darkLimit) darkCnt++;
+    mask[i] = blur[i] > tOtsu ? 255 : 0;
+  }
+  if (darkCnt / (dw * dh) < 0.04) return { corners: full, detected: false };
+
+  const closed = morphCloseRectU8(mask, dw, dh, 8, 8);
+  const cc = connectedComponentsWithStats(closed, dw, dh);
+  if (cc.numLabels <= 1) return { corners: full, detected: false };
+
+  let bestCid = 1;
+  for (let c = 2; c < cc.numLabels; c++) {
+    if (cc.areas[c] > cc.areas[bestCid]) bestCid = c;
+  }
+
+  // Collect boundary points of largest bright component
+  const bPts = [];
+  for (let y = 0; y < dh; y++) {
+    const row = y * dw;
+    let firstX = -1;
+    let lastX = -1;
+    for (let x = 0; x < dw; x++) {
+      if (cc.labels[row + x] === bestCid) {
+        if (firstX < 0) firstX = x;
+        lastX = x;
+      }
+    }
+    if (firstX >= 0) {
+      bPts.push([firstX, y]);
+      if (lastX !== firstX) bPts.push([lastX, y]);
+    }
+  }
+  const hull = convexHull2D(bPts);
+  if (hull.length < 4) return { corners: full, detected: false };
+
+  let hullArea = 0;
+  for (let i = 0; i < hull.length; i++) {
+    const p1 = hull[i];
+    const p2 = hull[(i + 1) % hull.length];
+    hullArea += p1[0] * p2[1] - p2[0] * p1[1];
+  }
+  hullArea = Math.abs(hullArea) * 0.5;
+  const areaRatio = hullArea / (dw * dh);
+  if (areaRatio < 0.25 || areaRatio > 0.96) {
+    return { corners: full, detected: false };
+  }
+
+  let peri = 0;
+  for (let i = 0; i < hull.length; i++) {
+    const p1 = hull[i];
+    const p2 = hull[(i + 1) % hull.length];
+    peri += Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+  }
+  let quad = null;
+  for (const epsF of [0.015, 0.02, 0.03, 0.04, 0.05]) {
+    const approx = rdpClosed(hull, epsF * peri);
+    if (approx.length === 4) {
+      quad = approx;
+      break;
+    }
+  }
+  if (!quad) {
+    // Fallback to axis extrema on rotated hull
+    let bestBox = null;
+    let bestArea = Infinity;
+    for (let i = 0; i < hull.length; i++) {
+      const a = hull[i];
+      const b = hull[(i + 1) % hull.length];
+      const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+      const ca = Math.cos(-ang);
+      const sa = Math.sin(-ang);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of hull) {
+        const rx = p[0] * ca - p[1] * sa;
+        const ry = p[0] * sa + p[1] * ca;
+        if (rx < minX) minX = rx;
+        if (rx > maxX) maxX = rx;
+        if (ry < minY) minY = ry;
+        if (ry > maxY) maxY = ry;
+      }
+      const ar = (maxX - minX) * (maxY - minY);
+      if (ar < bestArea) {
+        bestArea = ar;
+        const cInv = Math.cos(ang);
+        const sInv = Math.sin(ang);
+        const toW = (rx, ry) => [rx * cInv - ry * sInv, rx * sInv + ry * cInv];
+        bestBox = [toW(minX, minY), toW(maxX, minY), toW(maxX, maxY), toW(minX, maxY)];
+      }
+    }
+    quad = bestBox;
+  }
+
+  const ordered = orderQuadPoints(quad);
+  const cx = (ordered[0][0] + ordered[1][0] + ordered[2][0] + ordered[3][0]) * 0.25;
+  const cy = (ordered[0][1] + ordered[1][1] + ordered[2][1] + ordered[3][1]) * 0.25;
+  const corners = ordered.map(([px, py]) => {
+    const ix = px + (cx - px) * 0.018;
+    const iy = py + (cy - py) * 0.018;
+    return [clamp(ix / dw, 0, 1), clamp(iy / dh, 0, 1)];
+  });
+  return { corners, detected: true };
+}
+
+function solveLinear8(A, b) {
+  const n = 8;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    }
+    [M[col], M[piv]] = [M[piv], M[col]];
+    const diag = M[col][col];
+    if (Math.abs(diag) < 1e-10) return null;
+    for (let j = col; j <= n; j++) M[col][j] /= diag;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let j = col; j <= n; j++) M[r][j] -= factor * M[col][j];
+    }
+  }
+  return M.map((r) => r[n]);
+}
+
+function computeHomography(srcPts, dstPts) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = srcPts[i];
+    const [u, v] = dstPts[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+  const h = solveLinear8(A, b);
+  return h ? [...h, 1] : null;
+}
+
+function warpPageQuadRGBA(rgba, w, h, normCorners) {
+  if (!normCorners || normCorners.length !== 4) return { rgba, width: w, height: h };
+  const pts = orderQuadPoints(normCorners.map(([nx, ny]) => [nx * w, ny * h]));
+  const [tl, tr, br, bl] = pts;
+  const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  const tw = Math.round(Math.max(dist(tr, tl), dist(br, bl)));
+  const th = Math.round(Math.max(dist(br, tr), dist(bl, tl)));
+  if (tw < 80 || th < 80) return { rgba, width: w, height: h };
+
+  const dstPts = [[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]];
+  // Map destination -> source directly
+  const H = computeHomography(dstPts, pts);
+  if (!H) return { rgba, width: w, height: h };
+
+  const out = new Uint8ClampedArray(tw * th * 4);
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) {
+      const denom = H[6] * x + H[7] * y + H[8];
+      const sx = clamp((H[0] * x + H[1] * y + H[2]) / denom, 0, w - 1);
+      const sy = clamp((H[3] * x + H[4] * y + H[5]) / denom, 0, h - 1);
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const x1 = Math.min(w - 1, x0 + 1);
+      const y1 = Math.min(h - 1, y0 + 1);
+      const wx = sx - x0;
+      const wy = sy - y0;
+      const i00 = (y0 * w + x0) * 4;
+      const i10 = (y0 * w + x1) * 4;
+      const i01 = (y1 * w + x0) * 4;
+      const i11 = (y1 * w + x1) * 4;
+      const dOff = (y * tw + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const a = rgba[i00 + c] + (rgba[i10 + c] - rgba[i00 + c]) * wx;
+        const b = rgba[i01 + c] + (rgba[i11 + c] - rgba[i01 + c]) * wx;
+        out[dOff + c] = Math.round(a + (b - a) * wy);
+      }
+      out[dOff + 3] = 255;
+    }
+  }
+  return { rgba: out, width: tw, height: th };
+}
+
+/* ---------------- Shadow & Background Normalization ---------------- */
+
+function removeShadowAndBackground(rgba, w, h, shadowStrength = 65) {
+  const strength = clamp(Math.round(shadowStrength), 0, 100);
+  if (strength === 0) {
+    return { normalizedRgba: new Uint8ClampedArray(rgba), bgGray: rgbaToGrayFloat(rgba, w, h) };
+  }
+
+  const sw = Math.max(16, Math.floor(w / 4));
+  const sh = Math.max(16, Math.floor(h / 4));
+  const smallRgba = resizeAreaRGBA(rgba, w, h, sw, sh);
+
+  let kBroad = Math.round(11 + (strength / 100) * 26);
+  kBroad = Math.max(7, Math.min(kBroad, Math.min(sw, sh) | 1));
+  if (kBroad % 2 === 0) kBroad++;
+  const rBroad = Math.floor(kBroad / 2);
+  const rLocal = Math.max(3, Math.floor(rBroad / 2));
+  const sigmaBroad = Math.max(2.0, rBroad * 0.42);
+  const sigmaLocal = Math.max(1.4, rLocal * 0.45);
+
+  const bgChannels = [];
+  for (let ch = 0; ch < 3; ch++) {
+    const chArr = new Float32Array(sw * sh);
+    for (let i = 0; i < sw * sh; i++) chArr[i] = smallRgba[i * 4 + ch];
+    const closedB = morphCloseFloat(chArr, sw, sh, rBroad, rBroad);
+    const bgBroad = gaussianBlurFloat(closedB, sw, sh, sigmaBroad);
+    const closedL = morphCloseFloat(chArr, sw, sh, rLocal, rLocal);
+    const bgLocal = gaussianBlurFloat(closedL, sw, sh, sigmaLocal);
+    const blended = new Float32Array(sw * sh);
+    for (let i = 0; i < sw * sh; i++) {
+      blended[i] = 0.65 * bgBroad[i] + 0.35 * bgLocal[i];
+    }
+    bgChannels.push(resizeLinearFloat(blended, sw, sh, w, h));
+  }
+
+  const n = w * h;
+  const bgGray = new Float32Array(n);
+  const divided = new Float32Array(n * 3);
+  const paperVals = [];
+
+  for (let i = 0; i < n; i++) {
+    const br = bgChannels[0][i];
+    const bg = bgChannels[1][i];
+    const bb = bgChannels[2][i];
+    bgGray[i] = 0.299 * br + 0.587 * bg + 0.114 * bb;
+
+    const r = (rgba[i * 4] / Math.max(br, 75)) * 255;
+    const g = (rgba[i * 4 + 1] / Math.max(bg, 75)) * 255;
+    const b = (rgba[i * 4 + 2] / Math.max(bb, 75)) * 255;
+    divided[i * 3] = r;
+    divided[i * 3 + 1] = g;
+    divided[i * 3 + 2] = b;
+
+    if ((i & 3) === 0) {
+      const dg = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (dg > 140) paperVals.push(dg);
+    }
+  }
+
+  let scaleWhite = 1.0;
+  if (paperVals.length > 60) {
+    paperVals.sort((a, b) => a - b);
+    const p90 = paperVals[Math.floor(paperVals.length * 0.9)];
+    if (p90 >= 210 && p90 < 254) {
+      scaleWhite = 255.0 / p90;
+    }
+  }
+
+  const normalizedRgba = new Uint8ClampedArray(n * 4);
+  for (let i = 0; i < n; i++) {
+    normalizedRgba[i * 4] = clamp(Math.round(divided[i * 3] * scaleWhite), 0, 255);
+    normalizedRgba[i * 4 + 1] = clamp(Math.round(divided[i * 3 + 1] * scaleWhite), 0, 255);
+    normalizedRgba[i * 4 + 2] = clamp(Math.round(divided[i * 3 + 2] * scaleWhite), 0, 255);
+    normalizedRgba[i * 4 + 3] = 255;
+  }
+
+  return { normalizedRgba, bgGray };
+}
+
+/* ---------------- Projection-Profile Auto-Deskew ---------------- */
+
+function rotateRgbaBilinear(rgba, w, h, deg, bgRgb = [255, 255, 255]) {
+  const rad = (-deg * Math.PI) / 180;
+  const ca = Math.cos(rad);
+  const sa = Math.sin(rad);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const dy = y - cy;
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx;
+      const sx = dx * ca + dy * sa + cx;
+      const sy = -dx * sa + dy * ca + cy;
+      const dOff = (y * w + x) * 4;
+      if (sx < 0 || sx >= w - 1 || sy < 0 || sy >= h - 1) {
+        out[dOff] = bgRgb[0];
+        out[dOff + 1] = bgRgb[1];
+        out[dOff + 2] = bgRgb[2];
+        out[dOff + 3] = 255;
+        continue;
+      }
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const wx = sx - x0;
+      const wy = sy - y0;
+      const i00 = (y0 * w + x0) * 4;
+      const i10 = i00 + 4;
+      const i01 = i00 + w * 4;
+      const i11 = i01 + 4;
+      for (let c = 0; c < 3; c++) {
+        const a = rgba[i00 + c] + (rgba[i10 + c] - rgba[i00 + c]) * wx;
+        const b = rgba[i01 + c] + (rgba[i11 + c] - rgba[i01 + c]) * wx;
+        out[dOff + c] = Math.round(a + (b - a) * wy);
+      }
+      out[dOff + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function deskewDocumentRGBA(croppedRgba, normalizedRgba, bgGray, w, h) {
+  if (Math.min(w, h) < 120) {
+    return { croppedRgba, normalizedRgba, bgGray, angle: 0 };
+  }
+  const sw = Math.max(64, Math.floor(w / 2));
+  const sh = Math.max(64, Math.floor(h / 2));
+  const smallRgba = resizeAreaRGBA(normalizedRgba, w, h, sw, sh);
+  const ink = new Float32Array(sw * sh);
+  let inkSum = 0;
+  const yLo = Math.floor(sh * 0.06);
+  const yHi = Math.floor(sh * 0.92);
+  const xLo = Math.floor(sw * 0.12);
+  const xHi = Math.floor(sw * 0.95);
+  for (let y = yLo; y < yHi; y++) {
+    for (let x = xLo; x < xHi; x++) {
+      const idx = y * sw + x;
+      const p = idx * 4;
+      const g = 0.299 * smallRgba[p] + 0.587 * smallRgba[p + 1] + 0.114 * smallRgba[p + 2];
+      const v = 255 - g;
+      if (v >= 45) {
+        ink[idx] = v;
+        inkSum++;
+      }
+    }
+  }
+  if (inkSum < 80) return { croppedRgba, normalizedRgba, bgGray, angle: 0 };
+
+  const rowSums = new Float64Array(sh);
+  const scoreAngle = (deg) => {
+    rowSums.fill(0);
+    const rad = (-deg * Math.PI) / 180;
+    const ca = Math.cos(rad);
+    const sa = Math.sin(rad);
+    const cx = sw * 0.5;
+    const cy = sh * 0.5;
+    for (let y = yLo; y < yHi; y++) {
+      const dy = y - cy;
+      for (let x = xLo; x < xHi; x++) {
+        const val = ink[y * sw + x];
+        if (val === 0) continue;
+        const ry = Math.round(-(x - cx) * sa + dy * ca + cy);
+        if (ry >= 0 && ry < sh) rowSums[ry] += val;
+      }
+    }
+    let mean = 0;
+    for (let y = 0; y < sh; y++) mean += rowSums[y];
+    mean /= sh;
+    let v = 0;
+    for (let y = 0; y < sh; y++) {
+      const d = rowSums[y] - mean;
+      v += d * d;
+    }
+    return v / sh;
+  };
+
+  const zeroScore = scoreAngle(0);
+  let bestAng = 0;
+  let bestScore = zeroScore;
+  for (let i = 0; i <= 44; i++) {
+    const ang = -5.5 + (11.0 * i) / 44;
+    if (Math.abs(ang) < 1e-6) continue;
+    const sc = scoreAngle(ang);
+    if (sc > bestScore) { bestScore = sc; bestAng = ang; }
+  }
+  for (let i = 0; i <= 12; i++) {
+    const ang = bestAng - 0.3 + (0.6 * i) / 12;
+    const sc = scoreAngle(ang);
+    if (sc > bestScore) { bestScore = sc; bestAng = ang; }
+  }
+  if (Math.abs(bestAng) < 0.25 || bestScore < zeroScore * 1.03) {
+    return { croppedRgba, normalizedRgba, bgGray, angle: 0 };
+  }
+
+  return {
+    croppedRgba: rotateRgbaBilinear(croppedRgba, w, h, bestAng, [255, 255, 255]),
+    normalizedRgba: rotateRgbaBilinear(normalizedRgba, w, h, bestAng, [255, 255, 255]),
+    bgGray,
+    angle: Math.round(bestAng * 100) / 100,
+  };
+}
+
+/* ---------------- Two-Stage Curved-Safe Ruled-Line & Spine Cleaner ---------------- */
+
+function suppressRuledLinesWithMeta(rgba, w, h) {
+  const n = w * h;
+  const gf = rgbaToGrayFloat(rgba, w, h);
+  const { chroma } = rgbBytesToLabAb(rgba, w, h);
+
+  const darkInk = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    darkInk[i] = gf[i] <= 187 || chroma[i] >= 14 ? 255 : 0;
+  }
+  const protDark = morphRectU8(darkInk, w, h, 2, 2, true);
+
+  // Horizontal 1D matched filter
+  const bx = new Float32Array(n);
+  boxBlurH(gf, bx, w, h, 8);
+  const candH = new Uint8Array(n);
+  const segW = Math.max(60, Math.floor(w / 20));
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    const a3 = clamp(y - 3, 0, h - 1) * w;
+    const b3 = clamp(y + 3, 0, h - 1) * w;
+    const a5 = clamp(y - 5, 0, h - 1) * w;
+    const b5 = clamp(y + 5, 0, h - 1) * w;
+    for (let x = 0; x < w; x++) {
+      const i = r + x;
+      if (protDark[i] || chroma[i] >= 16 || gf[i] <= 189 || gf[i] >= 249) continue;
+      const flank = Math.min(bx[a5 + x], bx[b5 + x]);
+      if (flank < 242) continue;
+      const ry = Math.max(0.5 * (bx[a3 + x] + bx[b3 + x]) - bx[i], 0.5 * (bx[a5 + x] + bx[b5 + x]) - bx[i]);
+      if (ry >= 2.3) candH[i] = 255;
+    }
+  }
+  const bhDet = morphCloseRectU8(candH, w, h, 12, 0);
+  const thDet = morphRectU8(bhDet, w, h, 0, 1, true);
+  const hlSeg = morphOpenRectU8(thDet, w, h, Math.floor(segW / 2), 0);
+  const hlBand = morphRectU8(hlSeg, w, h, 0, 3, true);
+
+  let maxRowCov = 0;
+  const minRowCov = w > h * 1.05 ? 0.28 : 0.52;
+  const peaks = [];
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    let cnt = 0;
+    for (let x = 0; x < w; x++) if (hlBand[r + x] > 0) cnt++;
+    const cov = cnt / w;
+    if (cov > maxRowCov) maxRowCov = cov;
+    if (cov >= minRowCov) {
+      if (peaks.length === 0 || y - peaks[peaks.length - 1] > 14) peaks.push(y);
+    }
+  }
+  const hasHLines = peaks.length >= 5 || maxRowCov >= 0.65;
+
+  // Vertical 1D matched filter
+  const by = new Float32Array(n);
+  boxBlurV(gf, by, w, h, 8);
+  const candV = new Uint8Array(n);
+  const segH = Math.max(60, Math.floor(h / 20));
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = r + x;
+      if (protDark[i] || chroma[i] >= 16 || gf[i] <= 189 || gf[i] >= 249) continue;
+      const l5 = clamp(x - 5, 0, w - 1);
+      const r5 = clamp(x + 5, 0, w - 1);
+      const flank = Math.min(by[r + l5], by[r + r5]);
+      if (flank < 242) continue;
+      const l3 = clamp(x - 3, 0, w - 1);
+      const r3 = clamp(x + 3, 0, w - 1);
+      const rx = Math.max(0.5 * (by[r + l3] + by[r + r3]) - by[i], 0.5 * (by[r + l5] + by[r + r5]) - by[i]);
+      if (rx >= 2.3) candV[i] = 255;
+    }
+  }
+  const bvDet = morphCloseRectU8(candV, w, h, 0, 12);
+  const tvDet = morphRectU8(bvDet, w, h, 1, 0, true);
+  const vlSeg = morphOpenRectU8(tvDet, w, h, 0, Math.floor(segH / 2));
+  const vlBand = morphRectU8(vlSeg, w, h, 3, 0, true);
+
+  let maxColCov = 0;
+  for (let x = 0; x < w; x++) {
+    let cnt = 0;
+    for (let y = 0; y < h; y++) if (vlBand[y * w + x] > 0) cnt++;
+    const cov = cnt / h;
+    if (cov > maxColCov) maxColCov = cov;
+  }
+  const hasVLines = maxColCov >= 0.50;
+  const hasRuledLines = hasHLines || hasVLines;
+
+  const out = new Uint8ClampedArray(rgba);
+  if (hasRuledLines) {
+    const r15 = gaussianBlurFloat(gf, w, h, 1.5);
+    let coreTotal = 0;
+    let coreDark = 0;
+    for (let i = 0; i < n; i++) {
+      if (r15[i] - gf[i] >= 6.0 && hlBand[i] === 0 && vlBand[i] === 0) {
+        coreTotal++;
+        if (gf[i] < 160 || chroma[i] >= 16) coreDark++;
+      }
+    }
+    const hasDarkPen = coreTotal >= 40 && coreDark / coreTotal >= 0.18;
+    if (hasDarkPen) {
+      const faint = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        faint[i] = gf[i] > 189 && gf[i] < 252 && chroma[i] < 16 ? 255 : 0;
+      }
+      const hlOpenRx = Math.max(22, Math.floor(Math.max(45, Math.floor(w / 24)) / 2));
+      const vlOpenRy = Math.max(22, Math.floor(Math.max(45, Math.floor(h / 24)) / 2));
+      const hl = morphRectU8(
+        morphOpenRectU8(morphRectU8(morphCloseRectU8(faint, w, h, 7, 0), w, h, 0, 1, true), w, h, hlOpenRx, 0),
+        w, h, 0, 1, true
+      );
+      const vl = morphRectU8(
+        morphOpenRectU8(morphRectU8(morphCloseRectU8(faint, w, h, 0, 7), w, h, 1, 0, true), w, h, 0, vlOpenRy),
+        w, h, 1, 0, true
+      );
+      for (let i = 0; i < n; i++) {
+        if ((hl[i] > 0 || vl[i] > 0) && protDark[i] === 0) {
+          out[i * 4] = 255; out[i * 4 + 1] = 255; out[i * 4 + 2] = 255;
+        }
+      }
+    } else {
+      // Pure faint-pencil lined notebook: protect crossing faint pencil strokes
+      const hl = morphRectU8(hlSeg, w, h, 0, 2, true);
+      const vl = hasVLines ? morphRectU8(vlSeg, w, h, 2, 0, true) : new Uint8Array(n);
+      const crossInk = new Uint8Array(n);
+      for (let y = 0; y < h; y++) {
+        const r = y * w;
+        for (let x = 0; x < w; x++) {
+          const i = r + x;
+          const hCurv = 0.5 * (gf[r + clamp(x - 2, 0, w - 1)] + gf[r + clamp(x + 2, 0, w - 1)]) - gf[i];
+          crossInk[i] = gf[i] <= 187 || chroma[i] >= 14 || hCurv >= 5.5 ? 255 : 0;
+        }
+      }
+      const protCross = morphRectU8(crossInk, w, h, 2, 2, true);
+      for (let i = 0; i < n; i++) {
+        if ((hl[i] > 0 || vl[i] > 0) && protCross[i] === 0) {
+          out[i * 4] = 255; out[i * 4 + 1] = 255; out[i * 4 + 2] = 255;
+        }
+      }
+    }
+  }
+
+  // Center binding spine cleanup on open two-page spreads
+  if (w > h * 1.05 && w >= 300) {
+    const xStart = Math.floor(w * 0.45);
+    const xEnd = Math.floor(w * 0.55);
+    const gw = xEnd - xStart;
+    const counts = new Int32Array(gw);
+    for (let y = 0; y < h; y++) {
+      const r = y * w;
+      for (let dx = 0; dx < gw; dx++) {
+        const i = r + xStart + dx;
+        if (gf[i] < 234 && chroma[i] < 20) counts[dx]++;
+      }
+    }
+    let bestDx = 0;
+    for (let dx = 1; dx < gw; dx++) if (counts[dx] > counts[bestDx]) bestDx = dx;
+    const sorted = Array.from(counts).sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)] || 0;
+    const peak = counts[bestDx];
+    if (peak >= Math.max(Math.floor(0.14 * h), Math.floor(med * 2.5)) && med < 0.16 * h) {
+      const sx = xStart + bestDx;
+      let topCnt = 0;
+      let botCnt = 0;
+      for (let y = 0; y < Math.floor(h * 0.2); y++) {
+        for (let x = Math.max(0, sx - 2); x <= Math.min(w - 1, sx + 2); x++) {
+          const i = y * w + x;
+          if (gf[i] < 234 && chroma[i] < 20) topCnt++;
+        }
+      }
+      for (let y = Math.floor(h * 0.8); y < h; y++) {
+        for (let x = Math.max(0, sx - 2); x <= Math.min(w - 1, sx + 2); x++) {
+          const i = y * w + x;
+          if (gf[i] < 234 && chroma[i] < 20) botCnt++;
+        }
+      }
+      if (topCnt >= 6 && botCnt >= 6) {
+        const x0 = Math.max(0, sx - 7);
+        const x1 = Math.min(w, sx + 8);
+        const bandW = x1 - x0;
+        const padL = Math.max(0, x0 - 8);
+        const padR = Math.min(w, x1 + 8);
+        const pw = padR - padL;
+        const cross = new Uint8Array(pw * h);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < pw; x++) {
+            const idx = y * w + padL + x;
+            cross[y * pw + x] = gf[idx] <= 155 || chroma[idx] >= 20 ? 255 : 0;
+          }
+        }
+        const hCross = morphRectU8(morphOpenRectU8(cross, pw, h, 6, 0), pw, h, 1, 1, true);
+        for (let y = 0; y < h; y++) {
+          for (let x = x0; x < x1; x++) {
+            const i = y * w + x;
+            const ci = y * pw + (x - padL);
+            if (chroma[i] < 20 && hCross[ci] === 0) {
+              out[i * 4] = 255; out[i * 4 + 1] = 255; out[i * 4 + 2] = 255;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { rgba: out, hasRuledLines };
+}
+
+/* ---------------- Ink Extraction & Layer Clustering ---------------- */
+
+function hysteresisReconstruct(strong, weak, w, h) {
+  const n = w * h;
+  const comb = new Uint8Array(n);
+  let anyStrong = false;
+  for (let i = 0; i < n; i++) {
+    if (strong[i]) { anyStrong = true; comb[i] = 255; }
+    else if (weak[i]) comb[i] = 255;
+  }
+  if (!anyStrong) return new Uint8Array(n);
+  const cc = connectedComponentsWithStats(comb, w, h);
+  const keep = new Uint8Array(cc.numLabels);
+  for (let i = 0; i < n; i++) {
+    if (strong[i]) {
+      const lbl = cc.labels[i];
+      if (lbl > 0) keep[lbl] = 1;
+    }
+  }
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const lbl = cc.labels[i];
+    if (lbl > 0 && keep[lbl]) out[i] = 255;
+  }
+  return out;
+}
+
+function removeBorderDeskArtifacts(mask, w, h, hiScale) {
+  const cc = connectedComponentsWithStats(mask, w, h);
+  if (cc.numLabels <= 1) return mask;
+  const totalArea = w * h;
+  const margin = 3 * hiScale;
+  const clipMargin = 2 * hiScale;
+  const drop = new Uint8Array(cc.numLabels);
+
+  for (let cid = 1; cid < cc.numLabels; cid++) {
+    const area = cc.areas[cid];
+    const x0 = cc.minX[cid];
+    const y0 = cc.minY[cid];
+    const x1 = cc.maxX[cid] + 1;
+    const y1 = cc.maxY[cid] + 1;
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+
+    if (y0 >= Math.floor(0.905 * h) && bw >= Math.floor(0.35 * w) && bh <= Math.floor(0.095 * h)) {
+      drop[cid] = 1; continue;
+    }
+    if (y1 <= Math.floor(0.08 * h) && bw >= Math.floor(0.35 * w) && bh <= Math.floor(0.085 * h)) {
+      drop[cid] = 1; continue;
+    }
+    if ((x1 <= Math.floor(0.06 * w) || x0 >= Math.floor(0.94 * w)) && bh >= Math.floor(0.35 * h) && bw <= Math.floor(0.07 * w)) {
+      drop[cid] = 1; continue;
+    }
+
+    const touchesTop = y0 <= margin;
+    const touchesBot = y1 >= h - margin;
+    const touchesLeft = x0 <= margin;
+    const touchesRight = x1 >= w - margin;
+    if (!touchesTop && !touchesBot && !touchesLeft && !touchesRight) continue;
+
+    if ((touchesTop || touchesBot) && bw > 0.08 * w && bh < 0.08 * h) { drop[cid] = 1; continue; }
+    if ((touchesLeft || touchesRight) && bh > 0.08 * h && bw < 0.08 * w) { drop[cid] = 1; continue; }
+
+    const cx = cc.sumX[cid] / Math.max(1, area);
+    const cy = cc.sumY[cid] / Math.max(1, area);
+    const clipped = x0 <= clipMargin || y0 <= clipMargin || x1 >= w - clipMargin || y1 >= h - clipMargin;
+    const outer = cx < 0.035 * w || cx > 0.965 * w || cy < 0.035 * h || cy > 0.965 * h;
+    if (clipped && outer && area < totalArea * 0.04) { drop[cid] = 1; continue; }
+  }
+
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const lbl = cc.labels[i];
+    if (lbl > 0 && !drop[lbl]) out[i] = 255;
+  }
+  return out;
+}
+
+function filterSmallSpeckles(mask, w, h, minSpeckle) {
+  if (minSpeckle <= 1) return mask;
+  const cc = connectedComponentsWithStats(mask, w, h);
+  if (cc.numLabels <= 1) return mask;
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const lbl = cc.labels[i];
+    if (lbl > 0 && cc.areas[lbl] >= minSpeckle) out[i] = 255;
+  }
+  return out;
+}
+
+function smoothHiContoursPreserveDots(mask, w, h, hiScale) {
+  if (hiScale < 2) return mask;
+  const f = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) f[i] = mask[i];
+  const blur = gaussianBlurFloat(f, w, h, 0.55);
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    out[i] = blur[i] >= 120 ? 255 : 0;
+  }
+  return out;
+}
+
+function clusterHueAndBuildLayers(
+  normalizedRgba,
+  inkMask1x,
+  hiMask,
+  upGray,
+  da1x,
+  db1x,
+  chroma1x,
+  daHi,
+  dbHi,
+  chromaHi,
+  w,
+  h,
+  hiW,
+  hiH,
+  hiScale,
+  options
+) {
+  const ys = [];
+  const xs = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (inkMask1x[y * w + x] > 0) { ys.push(y); xs.push(x); }
+    }
+  }
+  if (ys.length === 0) return [];
+
+  let chromaCnt = 0;
+  for (let k = 0; k < ys.length; k++) {
+    if (chroma1x[ys[k] * w + xs[k]] >= 14.5) chromaCnt++;
+  }
+  const chromaFrac = chromaCnt / ys.length;
+
+  if (options.colorMode === "monochrome" || (chromaFrac < 0.0035 && chromaCnt < 75)) {
+    let hexCol = "#111827";
+    if (options.colorMode === "monochrome") {
+      const [mr, mg, mb] = hexToRgb(options.monoColor);
+      hexCol = rgbToHex(mr, mg, mb);
+    }
+    const smoothHi = smoothHiContoursPreserveDots(hiMask, hiW, hiH, hiScale);
+    return [{ color: hexCol, mask: smoothHi }];
+  }
+
+  // Separate neutral vs chromatic ink
+  const neutralIdx = [];
+  const coreChromaIdx = [];
+  for (let k = 0; k < ys.length; k++) {
+    const idx = ys[k] * w + xs[k];
+    const c = chroma1x[idx];
+    if (c < 13.5) neutralIdx.push(idx);
+    if (c >= 15.0) coreChromaIdx.push(idx);
+  }
+  if (coreChromaIdx.length < 12) {
+    coreChromaIdx.length = 0;
+    for (let k = 0; k < ys.length; k++) {
+      const idx = ys[k] * w + xs[k];
+      if (chroma1x[idx] >= 10.5) coreChromaIdx.push(idx);
+    }
+  }
+
+  const hasNeutral = neutralIdx.length >= Math.max(10, Math.floor(ys.length * 0.005));
+  const maxTotal = clamp(Math.round(options.maxColors || 5), 2, 8);
+  const kChromaMax = Math.max(1, maxTotal - (hasNeutral ? 1 : 0));
+
+  const survivingUnits = [];
+  const survivingHex = [];
+
+  if (coreChromaIdx.length > 0) {
+    const units = coreChromaIdx.map((idx) => {
+      const ch = Math.max(chroma1x[idx], 1e-4);
+      return [da1x[idx] / ch, db1x[idx] / ch];
+    });
+    const kTarget = Math.min(kChromaMax, units.length);
+    const centers = [];
+    // Deterministic farthest-first seed init (K-means++ style)
+    centers.push([...units[0]]);
+    while (centers.length < kTarget) {
+      let bestI = 0;
+      let bestD = -1;
+      for (let i = 0; i < units.length; i += Math.max(1, Math.floor(units.length / 400))) {
+        let minDot = 1;
+        for (const c of centers) {
+          const d = 1 - (units[i][0] * c[0] + units[i][1] * c[1]);
+          if (d < minDot) minDot = d;
+        }
+        if (minDot > bestD) { bestD = minDot; bestI = i; }
+      }
+      centers.push([...units[bestI]]);
+    }
+
+    const assign = new Int32Array(units.length);
+    for (let it = 0; it < 12; it++) {
+      const sums = centers.map(() => [0, 0, 0]);
+      for (let i = 0; i < units.length; i++) {
+        let bestC = 0;
+        let bestDot = -2;
+        for (let c = 0; c < kTarget; c++) {
+          const dot = units[i][0] * centers[c][0] + units[i][1] * centers[c][1];
+          if (dot > bestDot) { bestDot = dot; bestC = c; }
+        }
+        assign[i] = bestC;
+        sums[bestC][0] += units[i][0];
+        sums[bestC][1] += units[i][1];
+        sums[bestC][2]++;
+      }
+      for (let c = 0; c < kTarget; c++) {
+        const len = Math.hypot(sums[c][0], sums[c][1]);
+        if (len > 1e-6) {
+          centers[c][0] = sums[c][0] / len;
+          centers[c][1] = sums[c][1] / len;
+        }
+      }
+    }
+
+    let active = [...new Set(assign)];
+    const cosThresh = Math.cos((28 * Math.PI) / 180);
+    let merged = true;
+    while (merged && active.length > 1) {
+      merged = false;
+      let bestPair = null;
+      let bestCos = cosThresh;
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          const ci = active[i];
+          const cj = active[j];
+          const cv = centers[ci][0] * centers[cj][0] + centers[ci][1] * centers[cj][1];
+          if (cv > bestCos) { bestCos = cv; bestPair = [ci, cj]; }
+        }
+      }
+      if (bestPair) {
+        const [ci, cj] = bestPair;
+        let ni = 0, nj = 0;
+        for (let k = 0; k < assign.length; k++) {
+          if (assign[k] === ci) ni++;
+          else if (assign[k] === cj) { nj++; assign[k] = ci; }
+        }
+        const bx = centers[ci][0] * ni + centers[cj][0] * nj;
+        const by = centers[ci][1] * ni + centers[cj][1] * nj;
+        const nrm = Math.hypot(bx, by);
+        if (nrm > 1e-6) centers[ci] = [bx / nrm, by / nrm];
+        active = active.filter((c) => c !== cj);
+        merged = true;
+      }
+    }
+
+    const minClusterPx = Math.max(12, Math.floor(units.length * 0.004));
+    const counts = new Map();
+    for (const c of active) counts.set(c, 0);
+    for (let k = 0; k < assign.length; k++) counts.set(assign[k], (counts.get(assign[k]) || 0) + 1);
+    let surviving = active.filter((c) => (counts.get(c) || 0) >= minClusterPx);
+    if (surviving.length === 0) surviving = [active[0]];
+
+    for (const cid of surviving) {
+      const chVals = [];
+      const pxIndices = [];
+      for (let k = 0; k < assign.length; k++) {
+        if (assign[k] === cid) {
+          const idx = coreChromaIdx[k];
+          chVals.push(chroma1x[idx]);
+          pxIndices.push(idx);
+        }
+      }
+      const chSorted = chVals.slice().sort((a, b) => a - b);
+      const medCh = chSorted[Math.floor(chSorted.length * 0.5)] || 0;
+      const rs = [], gs = [], bs = [];
+      for (let k = 0; k < pxIndices.length; k++) {
+        if (chVals[k] >= medCh) {
+          const p = pxIndices[k] * 4;
+          rs.push(normalizedRgba[p]);
+          gs.push(normalizedRgba[p + 1]);
+          bs.push(normalizedRgba[p + 2]);
+        }
+      }
+      rs.sort((a, b) => a - b); gs.sort((a, b) => a - b); bs.sort((a, b) => a - b);
+      const m = Math.floor(rs.length / 2);
+      survivingUnits.push(centers[cid]);
+      survivingHex.push(rgbToHex(rs[m] ?? 30, gs[m] ?? 30, bs[m] ?? 30));
+    }
+  }
+
+  const layersMeta = [];
+  const nHi = hiW * hiH;
+  const isChromaHi = new Uint8Array(nHi);
+  for (let i = 0; i < nHi; i++) {
+    isChromaHi[i] = chromaHi[i] >= 18 || (chromaHi[i] >= 9 && upGray[i] > 145) ? 1 : 0;
+  }
+
+  if (hasNeutral) {
+    const neutHiRaw = new Uint8Array(nHi);
+    let cntN = 0;
+    for (let i = 0; i < nHi; i++) {
+      if (hiMask[i] > 0 && !isChromaHi[i]) { neutHiRaw[i] = 255; cntN++; }
+    }
+    if (cntN > 0) {
+      layersMeta.push({ lum: 0, negCnt: -cntN, color: "#111827", mask: smoothHiContoursPreserveDots(neutHiRaw, hiW, hiH, hiScale) });
+    }
+  }
+
+  if (survivingUnits.length > 0) {
+    const rawLayers = survivingHex.map(() => new Uint8Array(nHi));
+    const counts = new Int32Array(survivingHex.length);
+    for (let i = 0; i < nHi; i++) {
+      if (hiMask[i] === 0) continue;
+      if (hasNeutral && !isChromaHi[i]) continue;
+      const a = daHi[i];
+      const b = dbHi[i];
+      let bestK = 0;
+      let bestDot = -1e9;
+      for (let k = 0; k < survivingUnits.length; k++) {
+        const dot = a * survivingUnits[k][0] + b * survivingUnits[k][1];
+        if (dot > bestDot) { bestDot = dot; bestK = k; }
+      }
+      rawLayers[bestK][i] = 255;
+      counts[bestK]++;
+    }
+    for (let k = 0; k < survivingHex.length; k++) {
+      if (counts[k] === 0) continue;
+      const [r, g, b] = hexToRgb(survivingHex[k]);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      layersMeta.push({
+        lum,
+        negCnt: -counts[k],
+        color: survivingHex[k],
+        mask: smoothHiContoursPreserveDots(rawLayers[k], hiW, hiH, hiScale),
+      });
+    }
+  }
+
+  layersMeta.sort((a, b) => (a.lum !== b.lum ? a.lum - b.lum : a.negCnt - b.negCnt));
+  // Lighter chromatic layers first, crisp dark ink last
+  return layersMeta.reverse().map((l) => ({ color: l.color, mask: l.mask }));
+}
+
+/* ---------------- Vectorizer 1: Compound EvenOdd Contour + Cubic Bezier ---------------- */
+
+function extractComponentLoops(mask, x0, y0, cw, ch, fullW) {
+  // Trace directed grid-crack half-edges with right-turn saddle preference so outer & inner holes
+  // are exact simple closed loops without any missing/filled interior holes.
+  const nextMap = new Map(); // pack (vx, vy) -> array of outgoing [nx, ny]
+  const key = (x, y) => (y << 14) | x;
+
+  const at = (lx, ly) => {
+    if (lx < 0 || ly < 0 || lx >= cw || ly >= ch) return false;
+    return mask[(y0 + ly) * fullW + (x0 + lx)] > 0;
+  };
+
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      if (!at(x, y)) continue;
+      const edges = [];
+      if (!at(x, y - 1)) edges.push([x, y, x + 1, y]);       // top -> right
+      if (!at(x + 1, y)) edges.push([x + 1, y, x + 1, y + 1]); // right -> down
+      if (!at(x, y + 1)) edges.push([x + 1, y + 1, x, y + 1]); // bottom -> left
+      if (!at(x - 1, y)) edges.push([x, y + 1, x, y]);       // left -> up
+      for (const [sx, sy, ex, ey] of edges) {
+        const k = key(sx, sy);
+        let arr = nextMap.get(k);
+        if (!arr) { arr = []; nextMap.set(k, arr); }
+        arr.push([ex, ey]);
+      }
+    }
+  }
+
+  const loops = [];
+  for (const [kStart, outs] of nextMap.entries()) {
+    while (outs.length > 0) {
+      const startX = kStart & 16383;
+      const startY = kStart >> 14;
+      const nextPt = outs.pop();
+      const loop = [[x0 + startX, y0 + startY]];
+      let prevX = startX;
+      let prevY = startY;
+      let curX = nextPt[0];
+      let curY = nextPt[1];
+      let safety = 0;
+
+      while ((curX !== startX || curY !== startY) && safety++ < cw * ch * 4 + 20) {
+        loop.push([x0 + curX, y0 + curY]);
+        const cand = nextMap.get(key(curX, curY));
+        if (!cand || cand.length === 0) break;
+        let pickIdx = 0;
+        if (cand.length > 1) {
+          // Resolve saddle vertex via sharpest clockwise (right) turn in screen coords
+          const inX = curX - prevX;
+          const inY = curY - prevY;
+          let bestScore = -999;
+          for (let idx = 0; idx < cand.length; idx++) {
+            const ox = cand[idx][0] - curX;
+            const oy = cand[idx][1] - curY;
+            const cross = inX * oy - inY * ox;
+            const dot = inX * ox + inY * oy;
+            const score = cross < 0 ? 10 + dot : cross > 0 ? -10 - dot : dot;
+            if (score > bestScore) { bestScore = score; pickIdx = idx; }
+          }
+        }
+        const nxt = cand.splice(pickIdx, 1)[0];
+        prevX = curX; prevY = curY;
+        curX = nxt[0]; curY = nxt[1];
+      }
+      if (loop.length >= 4) loops.push(loop);
+    }
+  }
+  return loops;
+}
+
+function taubinAndSimplifyLoop(rawPts, hiScale, smoothing) {
+  // 1. Remove collinear mid-points along grid steps first
+  const pts = [];
+  const nRaw = rawPts.length;
+  for (let i = 0; i < nRaw; i++) {
+    const prev = rawPts[(i - 1 + nRaw) % nRaw];
+    const cur = rawPts[i];
+    const nxt = rawPts[(i + 1) % nRaw];
+    const c = (cur[0] - prev[0]) * (nxt[1] - cur[1]) - (cur[1] - prev[1]) * (nxt[0] - cur[0]);
+    if (c !== 0) pts.push(cur);
+  }
+  if (pts.length < 3) return [];
+
+  // 2. Identify sharp corners before smoothing
+  const n = pts.length;
+  const isCorner = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const v1x = p1[0] - p0[0], v1y = p1[1] - p0[1];
+    const v2x = p2[0] - p1[0], v2y = p2[1] - p1[1];
+    const l1 = Math.hypot(v1x, v1y);
+    const l2 = Math.hypot(v2x, v2y);
+    if (l1 > 2.2 * hiScale && l2 > 2.2 * hiScale) {
+      const cosA = (v1x * v2x + v1y * v2y) / (l1 * l2);
+      if (cosA < 0.62) isCorner[i] = 1;
+    }
+  }
+
+  // 3. Corner-pinned zero-shrinkage Taubin smoothing (3 passes)
+  let cur = pts.map((p) => [p[0], p[1]]);
+  const passes = smoothing >= 1.5 ? 4 : 3;
+  for (let p = 0; p < passes; p++) {
+    for (const lam of [0.46, -0.48]) {
+      const next = cur.map((pt, i) => {
+        if (isCorner[i]) return pt;
+        const a = cur[(i - 1 + n) % n];
+        const b = cur[(i + 1) % n];
+        return [
+          pt[0] + lam * (0.5 * (a[0] + b[0]) - pt[0]),
+          pt[1] + lam * (0.5 * (a[1] + b[1]) - pt[1]),
+        ];
+      });
+      cur = next;
+    }
+  }
+
+  // 4. Ramer-Douglas-Peucker simplification preserving corners & overall tolerance
+  const eps = (0.32 + smoothing * 0.24) * hiScale;
+  const simp = rdpClosed(cur, Math.max(0.45, eps));
+  return simp.length >= 3 ? simp : cur;
+}
+
+function closedLoopToSvgSubpath(pts, invScale) {
+  const n = pts.length;
+  if (n < 3) return "";
+  const scaled = pts.map(([x, y]) => [x * invScale, y * invScale]);
+  const parts = [`M${fmtNum(scaled[0][0])} ${fmtNum(scaled[0][1])}`];
+
+  if (n === 3) {
+    parts.push(`L${fmtNum(scaled[1][0])} ${fmtNum(scaled[1][1])} L${fmtNum(scaled[2][0])} ${fmtNum(scaled[2][1])} Z`);
+    return parts.join(" ");
+  }
+
+  // Centripetal-weighted Catmull-Rom -> Cubic Bezier preserving sharp corners cleanly
+  const isSharp = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p0 = scaled[(i - 1 + n) % n];
+    const p1 = scaled[i];
+    const p2 = scaled[(i + 1) % n];
+    const v1x = p1[0] - p0[0], v1y = p1[1] - p0[1];
+    const v2x = p2[0] - p1[0], v2y = p2[1] - p1[1];
+    const d1 = Math.hypot(v1x, v1y);
+    const d2 = Math.hypot(v2x, v2y);
+    if (d1 > 1e-3 && d2 > 1e-3) {
+      const cosA = (v1x * v2x + v1y * v2y) / (d1 * d2);
+      if (cosA < 0.50) isSharp[i] = 1;
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    const p0 = scaled[(i - 1 + n) % n];
+    const p1 = scaled[i];
+    const p2 = scaled[(i + 1) % n];
+    const p3 = scaled[(i + 2) % n];
+    if (isSharp[i] && isSharp[(i + 1) % n]) {
+      parts.push(`L${fmtNum(p2[0])} ${fmtNum(p2[1])}`);
+      continue;
+    }
+    const tension = 0.20;
+    const t1x = isSharp[i] ? 0 : (p2[0] - p0[0]) * tension;
+    const t1y = isSharp[i] ? 0 : (p2[1] - p0[1]) * tension;
+    const t2x = isSharp[(i + 1) % n] ? 0 : (p3[0] - p1[0]) * tension;
+    const t2y = isSharp[(i + 1) % n] ? 0 : (p3[1] - p1[1]) * tension;
+    const c1x = p1[0] + t1x;
+    const c1y = p1[1] + t1y;
+    const c2x = p2[0] - t2x;
+    const c2y = p2[1] - t2y;
+    parts.push(
+      `C${fmtNum(c1x)} ${fmtNum(c1y)} ${fmtNum(c2x)} ${fmtNum(c2y)} ${fmtNum(p2[0])} ${fmtNum(p2[1])}`
+    );
+  }
+  parts.push("Z");
+  return parts.join(" ");
+}
+
+function vectorizeContourBezier(layers, width, height, hiW, hiH, hiScale, smoothing) {
+  const invScale = 1.0 / hiScale;
+  const pathAttrs = [];
+  const colorsSeen = [];
+  const colorSet = new Set();
+  let idx = 1;
+
+  for (const { color, mask } of layers) {
+    const cc = connectedComponentsWithStats(mask, hiW, hiH);
+    const normCol = color.toLowerCase();
+    for (let cid = 1; cid < cc.numLabels; cid++) {
+      if (cc.areas[cid] < hiScale * hiScale) continue;
+      const x0 = Math.max(0, cc.minX[cid] - 1);
+      const y0 = Math.max(0, cc.minY[cid] - 1);
+      const x1 = Math.min(hiW, cc.maxX[cid] + 2);
+      const y1 = Math.min(hiH, cc.maxY[cid] + 2);
+      const cw = x1 - x0;
+      const ch = y1 - y0;
+
+      // Isolate just this component so touching sibling IDs don't interfere
+      const loops = [];
+      const subMask = new Uint8Array(hiW * hiH);
+      for (let y = cc.minY[cid]; y <= cc.maxY[cid]; y++) {
+        const row = y * hiW;
+        for (let x = cc.minX[cid]; x <= cc.maxX[cid]; x++) {
+          if (cc.labels[row + x] === cid) subMask[row + x] = 255;
+        }
+      }
+      for (const loop of extractComponentLoops(subMask, x0, y0, cw, ch, hiW)) {
+        const smoothed = taubinAndSimplifyLoop(loop, hiScale, smoothing);
+        if (smoothed.length >= 3) {
+          const dSub = closedLoopToSvgSubpath(smoothed, invScale);
+          if (dSub) loops.push(dSub);
+        }
+      }
+      if (loops.length === 0) continue;
+      if (!colorSet.has(normCol)) { colorSet.add(normCol); colorsSeen.push(normCol); }
+      pathAttrs.push(
+        `<path id="vt-${idx++}" data-engine="vtracer" fill="${escapeXml(normCol)}" fill-rule="evenodd" stroke="${escapeXml(normCol)}" stroke-width="0" stroke-linecap="round" stroke-linejoin="round" paint-order="stroke fill" d="${loops.join(" ")}"/>`
+      );
+    }
+  }
+
+  const svg = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+    '  <g id="ink-layer" data-engine="vtracer">',
+    ...pathAttrs.map((p) => `    ${p}`),
+    "  </g>",
+    "</svg>",
+  ].join("\n");
+  return { svg, pathCount: pathAttrs.length, colors: colorsSeen };
+}
+
+/* ---------------- Vectorizer 2: Zhang-Suen Centerline Strokes ---------------- */
+
+function zhangSuenThin(src, w, h) {
+  const img = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) img[i] = src[i] > 0 ? 1 : 0;
+  const del = new Uint8Array(w * h);
+  let changed = true;
+  let maxIter = 45;
+
+  while (changed && maxIter-- > 0) {
+    changed = false;
+    for (let step = 0; step < 2; step++) {
+      del.fill(0);
+      for (let y = 1; y < h - 1; y++) {
+        const r = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const i = r + x;
+          if (img[i] === 0) continue;
+          const p2 = img[i - w];
+          const p3 = img[i - w + 1];
+          const p4 = img[i + 1];
+          const p5 = img[i + w + 1];
+          const p6 = img[i + w];
+          const p7 = img[i + w - 1];
+          const p8 = img[i - 1];
+          const p9 = img[i - w - 1];
+          const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+          if (B < 2 || B > 6) continue;
+          let A = 0;
+          if (p2 === 0 && p3 === 1) A++;
+          if (p3 === 0 && p4 === 1) A++;
+          if (p4 === 0 && p5 === 1) A++;
+          if (p5 === 0 && p6 === 1) A++;
+          if (p6 === 0 && p7 === 1) A++;
+          if (p7 === 0 && p8 === 1) A++;
+          if (p8 === 0 && p9 === 1) A++;
+          if (p9 === 0 && p2 === 1) A++;
+          if (A !== 1) continue;
+          if (step === 0) {
+            if (p2 * p4 * p6 === 0 && p4 * p6 * p8 === 0) { del[i] = 1; changed = true; }
+          } else {
+            if (p2 * p4 * p8 === 0 && p2 * p6 * p8 === 0) { del[i] = 1; changed = true; }
+          }
+        }
+      }
+      for (let i = 0; i < w * h; i++) if (del[i]) img[i] = 0;
+    }
+  }
+  return img;
+}
+
+function vectorizeCenterline(layers, width, height, hiW, hiH, hiScale, smoothing, strokeScale) {
+  const nbrs8 = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];
+  const pathAttrs = [];
+  const colorsSeen = [];
+  const colorSet = new Set();
+  let idx = 1;
+
+  for (const { color, mask } of layers) {
+    const m1x = hiScale > 1 ? resizeAreaUint8Mask(mask, hiW, hiH, width, height, 85) : mask;
+    const skel = zhangSuenThin(m1x, width, height);
+    const normCol = color.toLowerCase();
+    const visited = new Uint8Array(width * height);
+
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const start = y * width + x;
+        if (skel[start] === 0 || visited[start]) continue;
+
+        // Prefer starting at endpoints (degree == 1)
+        let deg = 0;
+        for (const [dx, dy] of nbrs8) {
+          if (skel[(y + dy) * width + (x + dx)]) deg++;
+        }
+        if (deg > 2) continue;
+
+        const pts = [[x, y]];
+        visited[start] = 1;
+        let cx = x, cy = y;
+        let px = -1, py = -1;
+
+        while (true) {
+          let bestN = null;
+          let bestAlign = -9;
+          const vx = px >= 0 ? cx - px : 0;
+          const vy = py >= 0 ? cy - py : 0;
+          for (const [dx, dy] of nbrs8) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+            const ni = ny * width + nx;
+            if (!skel[ni] || visited[ni]) continue;
+            const align = vx * dx + vy * dy;
+            if (align > bestAlign) { bestAlign = align; bestN = [nx, ny]; }
+          }
+          if (!bestN) break;
+          visited[bestN[1] * width + bestN[0]] = 1;
+          pts.push(bestN);
+          px = cx; py = cy;
+          cx = bestN[0]; cy = bestN[1];
+          if (pts.length > 4000) break;
+        }
+
+        if (pts.length < 2) continue;
+        const eps = Math.max(0.45, smoothing * 0.65);
+        const simp = rdpClosed(pts.length > 3 ? [...pts, pts[pts.length - 1]] : pts, eps);
+        const cleanPts = simp.length >= 2 ? simp : pts;
+        const sw = Math.max(1.2, Math.min(8.0, 2.2 * strokeScale));
+
+        const parts = [`M${fmtNum(cleanPts[0][0])} ${fmtNum(cleanPts[0][1])}`];
+        if (cleanPts.length === 2) {
+          parts.push(`L${fmtNum(cleanPts[1][0])} ${fmtNum(cleanPts[1][1])}`);
+        } else {
+          for (let k = 1; k < cleanPts.length - 1; k++) {
+            const mx = (cleanPts[k][0] + cleanPts[k + 1][0]) * 0.5;
+            const my = (cleanPts[k][1] + cleanPts[k + 1][1]) * 0.5;
+            parts.push(`Q${fmtNum(cleanPts[k][0])} ${fmtNum(cleanPts[k][1])} ${fmtNum(mx)} ${fmtNum(my)}`);
+          }
+          const last = cleanPts[cleanPts.length - 1];
+          parts.push(`L${fmtNum(last[0])} ${fmtNum(last[1])}`);
+        }
+
+        if (!colorSet.has(normCol)) { colorSet.add(normCol); colorsSeen.push(normCol); }
+        pathAttrs.push(
+          `<path id="st-${idx++}" data-engine="centerline" fill="none" stroke="${escapeXml(normCol)}" stroke-width="${sw.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" d="${parts.join(" ")}"/>`
+        );
+      }
+    }
+  }
+
+  const svg = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
+    '  <g id="ink-layer" data-engine="centerline">',
+    ...pathAttrs.map((p) => `    ${p}`),
+    "  </g>",
+    "</svg>",
+  ].join("\n");
+  return { svg, pathCount: pathAttrs.length, colors: colorsSeen };
+}
+
+/* ---------------- Full Conversion Pipeline ---------------- */
+
+function runFullConversion(rawRgba, rawW, rawH, opts) {
+  const qualityMode = opts.qualityMode || "high";
+  const maxDimMap = { high: 1900, pencil: 1800, balanced: 1500 };
+  const targetMaxDim = opts.maxDimension > 0 ? Math.min(2200, opts.maxDimension) : (maxDimMap[qualityMode] || 1900);
+
+  let rgba = rawRgba;
+  let w = rawW;
+  let h = rawH;
+
+  let usedCorners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+  if (Array.isArray(opts.corners) && opts.corners.length === 4) {
+    usedCorners = opts.corners;
+    const warped = warpPageQuadRGBA(rgba, w, h, opts.corners);
+    rgba = warped.rgba; w = warped.width; h = warped.height;
+  } else if (opts.autoCrop !== false) {
+    const det = detectPageCornersRGBA(rgba, w, h);
+    if (det.detected) {
+      usedCorners = det.corners;
+      const warped = warpPageQuadRGBA(rgba, w, h, det.corners);
+      rgba = warped.rgba; w = warped.width; h = warped.height;
+    }
+  }
+
+  if (Math.max(w, h) > targetMaxDim) {
+    const s = targetMaxDim / Math.max(w, h);
+    const nw = Math.max(1, Math.round(w * s));
+    const nh = Math.max(1, Math.round(h * s));
+    rgba = resizeAreaRGBA(rgba, w, h, nw, nh);
+    w = nw; h = nh;
+  }
+
+  let { normalizedRgba, bgGray } = removeShadowAndBackground(rgba, w, h, opts.shadowStrength ?? 65);
+
+  if (opts.autoDeskew !== false) {
+    const deskewed = deskewDocumentRGBA(rgba, normalizedRgba, bgGray, w, h);
+    rgba = deskewed.croppedRgba;
+    normalizedRgba = deskewed.normalizedRgba;
+  }
+
+  let hasRuledLines = false;
+  if (opts.removeLines !== false) {
+    const cleaned = suppressRuledLinesWithMeta(normalizedRgba, w, h);
+    normalizedRgba = cleaned.rgba;
+    hasRuledLines = cleaned.hasRuledLines;
+  }
+
+  // Supersampling chosen to stay crisp while keeping Web Worker memory mobile-safe
+  let hiScale = 2;
+  if (qualityMode !== "balanced" && Math.min(w, h) <= 1150 && Math.max(w, h) <= 1600) {
+    hiScale = 3;
+  }
+  const hiW = w * hiScale;
+  const hiH = h * hiScale;
+  const n = w * h;
+  const nHi = hiW * hiH;
+
+  const gf = rgbaToGrayFloat(normalizedRgba, w, h);
+  const r15 = gaussianBlurFloat(gf, w, h, 1.5);
+
+  const smoothVals = [];
+  for (let i = 0; i < n; i++) {
+    if (bgGray[i] >= 100 && gf[i] > 235 && Math.abs(r15[i] - gf[i]) < 3.0) {
+      smoothVals.push(gf[i]);
+    }
+  }
+  let paperStd = 2.8;
+  let paperMed = 253.0;
+  if (smoothVals.length > 200) {
+    smoothVals.sort((a, b) => a - b);
+    paperMed = smoothVals[Math.floor(smoothVals.length * 0.5)];
+    let mean = 0;
+    for (const v of smoothVals) mean += v;
+    mean /= smoothVals.length;
+    let varSum = 0;
+    for (const v of smoothVals) varSum += (v - mean) * (v - mean);
+    paperStd = clamp(Math.sqrt(varSum / smoothVals.length), 1.2, 8.0);
+  }
+
+  const ridgeThr1x = Math.max(5.5, 2.1 * paperStd);
+  const depthThr1x = paperMed - Math.max(9.0, 3.5 * paperStd);
+  const coreVals = [];
+  for (let i = 0; i < n; i++) {
+    if (bgGray[i] >= 100 && r15[i] - gf[i] >= ridgeThr1x && gf[i] < depthThr1x) {
+      coreVals.push(gf[i]);
+    }
+  }
+  let darkCoreFrac = 0;
+  let contrastGain = 1.0;
+  if (coreVals.length >= 80) {
+    let darkCnt = 0;
+    for (const v of coreVals) if (v < 145) darkCnt++;
+    darkCoreFrac = darkCnt / coreVals.length;
+    coreVals.sort((a, b) => a - b);
+    const p10 = coreVals[Math.floor(coreVals.length * 0.1)];
+    const inkDepth = Math.max(25, paperMed - p10);
+    contrastGain = clamp(140 / inkDepth, 1.0, 1.7);
+  }
+
+  const gfWork = new Float32Array(n);
+  if (contrastGain > 1.03) {
+    const dead = 2.2 * paperStd;
+    for (let i = 0; i < n; i++) {
+      const d = Math.max(0, paperMed - gf[i]);
+      const bd = d > dead ? dead + (d - dead) * contrastGain : d;
+      gfWork[i] = clamp(paperMed - bd, 0, 255);
+    }
+  } else {
+    gfWork.set(gf);
+  }
+
+  const { da: da1x, db: db1x, chroma: chroma1x } = rgbBytesToLabAb(normalizedRgba, w, h);
+  for (let i = 0; i < n; i++) {
+    if (bgGray[i] < 80) { da1x[i] = 0; db1x[i] = 0; chroma1x[i] = 0; }
+  }
+
+  const upRaw = hiScale > 1 ? resizeBicubicFloat(gf, w, h, hiW, hiH) : new Float32Array(gf);
+  const upGray = hiScale > 1 ? resizeBicubicFloat(gfWork, w, h, hiW, hiH) : new Float32Array(gfWork);
+  const daHi = hiScale > 1 ? resizeBicubicFloat(da1x, w, h, hiW, hiH) : da1x;
+  const dbHi = hiScale > 1 ? resizeBicubicFloat(db1x, w, h, hiW, hiH) : db1x;
+  const chromaHi = new Float32Array(nHi);
+  for (let i = 0; i < nHi; i++) chromaHi[i] = Math.hypot(daHi[i], dbHi[i]);
+
+  const bgHi = hiScale > 1 ? resizeLinearFloat(bgGray, w, h, hiW, hiH) : bgGray;
+
+  // Low-res PSF valley/stroke restoration
+  const lowResBoost = clamp((1250 - Math.min(w, h)) / 450, 0, 1);
+  let workGray = upGray;
+  if (lowResBoost > 0.02) {
+    const psfBlur = gaussianBlurFloat(upGray, hiW, hiH, 0.72 * hiScale);
+    workGray = new Float32Array(nHi);
+    const strokeCeil = paperMed - Math.max(15, 5.2 * paperStd);
+    for (let i = 0; i < nHi; i++) {
+      const detail = upGray[i] - psfBlur[i];
+      const posVal = Math.max(0, detail) * (0.95 * lowResBoost);
+      const negVal = upRaw[i] < strokeCeil ? Math.min(0, detail) * (0.65 * lowResBoost) : 0;
+      workGray[i] = clamp(upGray[i] + posVal + negVal, 0, 255);
+    }
+  }
+
+  const sens = clamp(Number(opts.sensitivity ?? 50), 0, 100);
+  const adj = clamp(Math.round(opts.thicknessAdjust ?? 0), -3, 3);
+  let tSeed = clamp(160 + sens * 0.76 + adj * 8, 125, 228);
+  let tWeak = Math.min(238, tSeed + 22);
+  const solidCoreT = clamp(110 + sens * 0.6 + adj * 7, 80, 175);
+  let deltaStrong = Math.max(4.5, 17.0 - sens * 0.12 - adj * 1.5);
+  let deltaWeak = Math.max(2.5, deltaStrong * 0.58);
+  if (qualityMode === "pencil") {
+    tSeed = Math.min(232, tSeed + 14);
+    tWeak = Math.min(242, tSeed + 18);
+    deltaStrong *= 0.72;
+    deltaWeak *= 0.72;
+  }
+
+  const bFine = gaussianBlurFloat(workGray, hiW, hiH, 0.85 * hiScale);
+  const bMed = gaussianBlurFloat(workGray, hiW, hiH, 1.5 * hiScale);
+  const bWide = gaussianBlurFloat(workGray, hiW, hiH, 3.1 * hiScale);
+
+  const isDarkPenLined = hasRuledLines && darkCoreFrac >= 0.2 && qualityMode !== "pencil";
+  const strongDark = new Uint8Array(nHi);
+  const weakDark = new Uint8Array(nHi);
+
+  let nearDarkHalo = null;
+  if (!isDarkPenLined) {
+    const darkPrint = new Uint8Array(nHi);
+    for (let i = 0; i < nHi; i++) darkPrint[i] = upRaw[i] < 182 ? 255 : 0;
+    const radH = Math.round(3.5 * hiScale);
+    nearDarkHalo = morphRectU8(darkPrint, hiW, hiH, radH, radH, true);
+  }
+
+  const rawFaintCeil = Math.min(229, paperMed - Math.max(15.5, 5.4 * paperStd));
+  const rawFaintWeakCeil = Math.min(236, rawFaintCeil + 6.0);
+  const effStd = paperStd * (1 + 0.45 * (contrastGain - 1));
+  const sensScale = clamp(1.18 - (sens / 100) * 0.36, 0.78, 1.25);
+  const fFineMin = Math.max(5.2, 2.15 * effStd) * sensScale;
+  const fMedMin = Math.max(8.8, 3.1 * effStd) * sensScale;
+
+  for (let i = 0; i < nHi; i++) {
+    const wg = workGray[i];
+    const gFine = bFine[i] - wg;
+    const gMed = bMed[i] - wg;
+    const gWide = bWide[i] - wg;
+    const gDiff = isDarkPenLined ? gMed : Math.max(gMed, 1.22 * gFine);
+
+    if ((gDiff >= deltaStrong && wg < tSeed) || wg < solidCoreT) strongDark[i] = 1;
+    if (gDiff >= deltaWeak && wg < tWeak) weakDark[i] = 1;
+
+    if (!isDarkPenLined && bgHi[i] >= 95) {
+      const widePos = Math.max(gWide, 1.0);
+      const ur = upRaw[i];
+      if (
+        !nearDarkHalo[i] &&
+        gFine >= fFineMin &&
+        gMed >= fMedMin &&
+        gFine >= 0.4 * widePos &&
+        ur < rawFaintCeil
+      ) {
+        strongDark[i] = 1;
+      }
+      if (gFine >= fFineMin * 0.65 && gFine >= 0.35 * widePos && ur < rawFaintWeakCeil) {
+        weakDark[i] = 1;
+      }
+    }
+  }
+
+  let hiMask = hysteresisReconstruct(strongDark, weakDark, hiW, hiH);
+
+  // Mosquito speckle filter (< 9 native px without a dark core <= 172)
+  const ccMos = connectedComponentsWithStats(hiMask, hiW, hiH);
+  if (ccMos.numLabels > 1) {
+    const tinyLim = 9 * hiScale * hiScale;
+    const hasCore = new Uint8Array(ccMos.numLabels);
+    for (let i = 0; i < nHi; i++) {
+      const lbl = ccMos.labels[i];
+      if (lbl > 0 && upRaw[i] <= 172) hasCore[lbl] = 1;
+    }
+    for (let i = 0; i < nHi; i++) {
+      const lbl = ccMos.labels[i];
+      if (lbl > 0 && ccMos.areas[lbl] < tinyLim && !hasCore[lbl]) {
+        hiMask[i] = 0;
+      }
+    }
+  }
+
+  // Color layer hysteresis
+  if ((opts.colorMode || "color") === "color") {
+    const chMean = gaussianBlurFloat(chromaHi, hiW, hiH, 1.5 * hiScale);
+    const chSeedMin = Math.max(9.5, 16.5 - sens * 0.08);
+    const chWeakMin = Math.max(7.5, chSeedMin * 0.72);
+    const strongCol = new Uint8Array(nHi);
+    const weakCol = new Uint8Array(nHi);
+    for (let i = 0; i < nHi; i++) {
+      const ch = chromaHi[i];
+      const chD = ch - chMean[i];
+      if (((chD >= 2.8 && ch >= chSeedMin) || ch >= 44) && upGray[i] < 249) strongCol[i] = 1;
+      if (chD >= 1.5 && ch >= chWeakMin && upGray[i] < 251) weakCol[i] = 1;
+    }
+    const colMaskHi = hysteresisReconstruct(strongCol, weakCol, hiW, hiH);
+    for (let i = 0; i < nHi; i++) if (colMaskHi[i]) hiMask[i] = 255;
+  }
+
+  if (opts.cleanMargins !== false) {
+    hiMask = removeBorderDeskArtifacts(hiMask, hiW, hiH, hiScale);
+  }
+  const minSpeckle = Number(opts.minSpeckle ?? 1);
+  if (minSpeckle > 0) {
+    hiMask = filterSmallSpeckles(hiMask, hiW, hiH, minSpeckle * hiScale * hiScale);
+  }
+
+  const inkMask1x = hiScale > 1 ? resizeAreaUint8Mask(hiMask, hiW, hiH, w, h, 85) : new Uint8Array(hiMask);
+
+  const layers = clusterHueAndBuildLayers(
+    normalizedRgba,
+    inkMask1x,
+    hiMask,
+    upGray,
+    da1x,
+    db1x,
+    chroma1x,
+    daHi,
+    dbHi,
+    chromaHi,
+    w,
+    h,
+    hiW,
+    hiH,
+    hiScale,
+    opts
+  );
+
+  // Build cleaned RGBA buffer for Before/After comparison
+  const cleanedRgba = new Uint8ClampedArray(n * 4);
+  cleanedRgba.fill(255);
+  for (const { color, mask } of layers) {
+    const [r, g, b] = hexToRgb(color);
+    const m1 = hiScale > 1 ? resizeAreaUint8Mask(mask, hiW, hiH, w, h, 85) : mask;
+    for (let i = 0; i < n; i++) {
+      if (m1[i] > 0) {
+        cleanedRgba[i * 4] = r;
+        cleanedRgba[i * 4 + 1] = g;
+        cleanedRgba[i * 4 + 2] = b;
+        cleanedRgba[i * 4 + 3] = 255;
+      }
+    }
+  }
+
+  const smoothing = clamp(Number(opts.smoothing ?? 1.2), 0.5, 4.5);
+  const strokeScale = clamp(Number(opts.strokeScale ?? 1.0), 0.5, 2.5);
+  const vec =
+    opts.engine === "centerline"
+      ? vectorizeCenterline(layers, w, h, hiW, hiH, hiScale, smoothing, strokeScale)
+      : vectorizeContourBezier(layers, w, h, hiW, hiH, hiScale, smoothing);
+
+  return {
+    svg: vec.svg,
+    width: w,
+    height: h,
+    pathCount: vec.pathCount,
+    colors: vec.colors,
+    engine: opts.engine || "vtracer",
+    usedCorners,
+    croppedRgba: rgba,
+    cleanedRgba,
+  };
+}
+
+self.onmessage = (e) => {
+  const { id, cmd, rgba, width, height, options } = e.data || {};
+  try {
+    if (cmd === "detect") {
+      const det = detectPageCornersRGBA(new Uint8ClampedArray(rgba), width, height);
+      self.postMessage({ id, ok: true, result: { ...det, width, height } });
+      return;
+    }
+    if (cmd === "convert") {
+      const t0 = performance.now();
+      const res = runFullConversion(new Uint8ClampedArray(rgba), width, height, options || {});
+      const processingMs = Math.round((performance.now() - t0) * 10) / 10;
+      const cropBuf = res.croppedRgba.buffer;
+      const cleanBuf = res.cleanedRgba.buffer;
+      self.postMessage(
+        {
+          id,
+          ok: true,
+          result: {
+            svg: res.svg,
+            width: res.width,
+            height: res.height,
+            path_count: res.pathCount,
+            colors: res.colors,
+            engine: res.engine,
+            used_corners: res.usedCorners,
+            processing_ms: processingMs,
+            croppedRgba: cropBuf,
+            cleanedRgba: cleanBuf,
+          },
+        },
+        [cropBuf, cleanBuf]
+      );
+      return;
+    }
+    throw new Error(`Unknown worker command: ${cmd}`);
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: err?.message || "スキャン処理に失敗しました。" });
+  }
+};
