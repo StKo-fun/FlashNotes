@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>FlashNotes — ノート画像 SVG変換 &amp; iPadエディタ</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-left" class="icon-btn" title="変換設定パネルを開閉" aria-label="変換設定パネルを開閉">
+          ☰
+        </button>
+        <div class="brand">
+          <span class="brand-mark">FN</span>
+          <div class="brand-text">
+            <h1>FlashNotes</h1>
+            <span class="brand-sub">Shadow-Free Note to Editable SVG</span>
+          </div>
+        </div>
+        <input
+          id="note-title-input"
+          class="note-title-input"
+          type="text"
+          value="無題のノート"
+          aria-label="ノートタイトル"
+          placeholder="ノート名..."
+        />
+      </div>
+
+      <div class="topbar-actions">
+        <label class="btn btn-primary file-trigger" title="写真やSVGを開く">
+          <span>📷 画像 / SVG</span>
+          <input id="file-input" type="file" accept="image/*,.svg" hidden />
+        </label>
+        <button id="btn-open-notes" class="btn btn-ghost" title="保存済みノート一覧">
+          📚 ノート一覧 <span id="notes-count-badge" class="badge">0</span>
+        </button>
+        <button id="btn-save-note" class="btn btn-ghost" title="サーバーに保存 (PC⇔iPad共有)">
+          💾 保存
+        </button>
+        <button id="btn-ipad-qr" class="btn btn-ghost" title="iPadで開くQRコード">
+          📱 iPad連携
+        </button>
+        <div class="btn-group">
+          <button id="btn-download-svg" class="btn btn-accent" title="SVGファイルを書き出し">
+            ⬇ SVG
+          </button>
+          <button id="btn-download-png" class="btn btn-ghost" title="PNG画像を書き出し">
+            PNG
+          </button>
+        </div>
+        <button id="btn-toggle-right" class="icon-btn" title="スタイル調整パネルを開閉" aria-label="スタイル調整パネルを開閉">
+          ⚙
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Panel: OpenCV & VTracer Conversion Settings -->
+      <aside id="left-panel" class="side-panel left-panel">
+        <div class="panel-header">
+          <h2>画像変換設定</h2>
+          <button id="btn-close-left" class="icon-btn mobile-only" aria-label="閉じる">✕</button>
+        </div>
+
+        <div class="panel-scroll">
+          <!-- Dropzone -->
+          <div id="dropzone" class="dropzone" tabindex="0">
+            <div class="dropzone-icon">📝</div>
+            <p class="dropzone-title">ノート画像をドロップ / 選択</p>
+            <p class="dropzone-hint">JPG / PNG / WebP / HEIC / SVG</p>
+          </div>
+
+          <div id="source-preview-card" class="source-preview-card hidden">
+            <img id="source-thumb" alt="元画像プレビュー" />
+            <div class="source-meta">
+              <span id="source-filename" class="truncate">image.jpg</span>
+              <span id="convert-stats" class="stats-pill">未変換</span>
+            </div>
+          </div>
+
+          <!-- Engine Selection -->
+          <div class="control-group">
+            <label class="group-label">ベクトル化エンジン</label>
+            <div class="segmented" id="engine-group">
+              <button type="button" class="seg-btn active" data-engine="centerline">
+                ストローク線
+                <small>太さ・位置編集◎</small>
+              </button>
+              <button type="button" class="seg-btn" data-engine="vtracer">
+                VTracer輪郭
+                <small>文字再現度◎</small>
+              </button>
+            </div>
+          </div>
+
+          <!-- Color Mode -->
+          <div class="control-group">
+            <label class="group-label">カラーモード</label>
+            <div class="segmented" id="color-mode-group">
+              <button type="button" class="seg-btn active" data-color-mode="color">カラー保持</button>
+              <button type="button" class="seg-btn" data-color-mode="monochrome">単色インク</button>
+            </div>
+          </div>
+
+          <div id="max-colors-row" class="control-row">
+            <div class="row-head">
+              <label for="opt-max-colors">色数上限</label>
+              <span id="val-max-colors" class="val-badge">5</span>
+            </div>
+            <input id="opt-max-colors" type="range" min="2" max="8" step="1" value="5" />
+          </div>
+
+          <div id="mono-color-row" class="control-row hidden">
+            <div class="row-head">
+              <label for="opt-mono-color">単色インク色</label>
+              <input id="opt-mono-color" type="color" value="#1a1a2e" />
+            </div>
+          </div>
+
+          <!-- OpenCV Preprocessing Sliders -->
+          <div class="control-row">
+            <div class="row-head">
+              <label for="opt-sensitivity">インク検出感度</label>
+              <span id="val-sensitivity" class="val-badge">52</span>
+            </div>
+            <input id="opt-sensitivity" type="range" min="10" max="95" step="1" value="52" />
+          </div>
+
+          <div class="control-row">
+            <div class="row-head">
+              <label for="opt-shadow">影・紙色除去の強さ</label>
+              <span id="val-shadow" class="val-badge">65</span>
+            </div>
+            <input id="opt-shadow" type="range" min="0" max="100" step="1" value="65" />
+          </div>
+
+          <div class="control-row">
+            <div class="row-head">
+              <label for="opt-speckle">ノイズ除去 (最小px)</label>
+              <span id="val-speckle" class="val-badge">6</span>
+            </div>
+            <input id="opt-speckle" type="range" min="1" max="40" step="1" value="6" />
+          </div>
+
+          <div class="control-row">
+            <div class="row-head">
+              <label for="opt-smoothing">曲線のなめらかさ</label>
+              <span id="val-smoothing" class="val-badge">1.6</span>
+            </div>
+            <input id="opt-smoothing" type="range" min="0.5" max="4.5" step="0.1" value="1.6" />
+          </div>
+
+          <div class="control-row">
+            <div class="row-head">
+              <label for="opt-thickness">二値化 太さ補正</label>
+              <span id="val-thickness" class="val-badge">0</span>
+            </div>
+            <input id="opt-thickness" type="range" min="-3" max="3" step="1" value="0" />
+          </div>
+
+          <div id="stroke-scale-row" class="control-row">
+            <div class="row-head">
+              <label for="opt-stroke-scale">初期線幅倍率</label>
+              <span id="val-stroke-scale" class="val-badge">1.0x</span>
+            </div>
+            <input id="opt-stroke-scale" type="range" min="0.5" max="2.5" step="0.1" value="1.0" />
+          </div>
+
+          <div class="checkbox-list">
+            <label class="check-item">
+              <input id="opt-remove-lines" type="checkbox" />
+              <span>ノート罫線・方眼線を除去</span>
+            </label>
+            <label class="check-item">
+              <input id="opt-auto-crop" type="checkbox" />
+              <span>自動遠近トリミング</span>
+            </label>
+            <label class="check-item">
+              <input id="opt-auto-reconvert" type="checkbox" checked />
+              <span>設定変更時に自動再変換</span>
+            </label>
+          </div>
+
+          <button id="btn-reconvert" class="btn btn-primary full-width" disabled>
+            ✨ この設定で再変換
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center: Interactive SVG Canvas & View Switcher -->
+      <section class="canvas-area">
+        <!-- Sub-toolbar: View mode, Paper background, Zoom -->
+        <div class="canvas-subbar">
+          <div class="view-tabs" id="view-tabs">
+            <button type="button" class="tab-btn active" data-view="svg">SVG編集</button>
+            <button type="button" class="tab-btn" data-view="cleaned">影除去プレビュー</button>
+            <button type="button" class="tab-btn" data-view="original">元画像比較</button>
+          </div>
+
+          <div class="paper-controls">
+            <label class="inline-label" for="paper-style-select">用紙:</label>
+            <select id="paper-style-select" class="compact-select">
+              <option value="white">白紙</option>
+              <option value="transparent">透明(チェッカー)</option>
+              <option value="lined">横罫線</option>
+              <option value="grid">方眼</option>
+              <option value="dots">ドット方眼</option>
+            </select>
+            <label class="check-inline" title="SVG書き出し時に用紙の背景・罫線を含める">
+              <input id="opt-export-paper" type="checkbox" />
+              <span>背景も書き出す</span>
+            </label>
+          </div>
+
+          <div class="zoom-controls">
+            <button id="btn-zoom-out" class="icon-btn-sm" title="縮小">－</button>
+            <button id="btn-zoom-reset" class="zoom-readout" title="100%にリセット">100%</button>
+            <button id="btn-zoom-in" class="icon-btn-sm" title="拡大">＋</button>
+            <button id="btn-zoom-fit" class="btn-mini" title="画面に合わせる">全体</button>
+          </div>
+        </div>
+
+        <!-- Stage -->
+        <div id="canvas-stage" class="canvas-stage">
+          <div id="viewport-transform" class="viewport-transform">
+            <div id="paper-sheet" class="paper-sheet paper-white">
+              <svg
+                id="editor-svg"
+                xmlns="http://www.w3.org/2000/svg"
+                version="1.1"
+                width="1200"
+                height="900"
+                viewBox="0 0 1200 900"
+              >
+                <g id="ink-layer" data-engine="drawn"></g>
+                <g id="editor-overlay"></g>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Image Comparison Views (hidden unless selected) -->
+          <div id="image-compare-view" class="image-compare-view hidden">
+            <img id="compare-img" alt="比較画像" />
+          </div>
+
+          <!-- Empty Hint Banner -->
+          <div id="empty-hint" class="empty-hint">
+            <p>📷 ノート画像を読み込むか、そのままペンで書き始められます</p>
+          </div>
+
+          <!-- Processing Overlay -->
+          <div id="loading-overlay" class="loading-overlay hidden">
+            <div class="spinner"></div>
+            <p>影を除去してSVG変換中...</p>
+          </div>
+        </div>
+
+        <!-- Bottom Floating iPad-friendly Tool Dock -->
+        <div class="tool-dock" role="toolbar" aria-label="描画・編集ツール">
+          <button type="button" class="tool-btn active" data-tool="select" title="選択・移動・拡大縮小">
+            <span class="tool-ico">↖</span>
+            <span class="tool-lbl">選択</span>
+          </button>
+          <button type="button" class="tool-btn" data-tool="lasso" title="投げ縄で囲んで選択">
+            <span class="tool-ico">⭘</span>
+            <span class="tool-lbl">投げ縄</span>
+          </button>
+          <button type="button" class="tool-btn" data-tool="pen" title="ペンで追記">
+            <span class="tool-ico">✒</span>
+            <span class="tool-lbl">ペン</span>
+          </button>
+          <button type="button" class="tool-btn" data-tool="marker" title="蛍光マーカー">
+            <span class="tool-ico">🖍</span>
+            <span class="tool-lbl">マーカー</span>
+          </button>
+          <button type="button" class="tool-btn" data-tool="eraser" title="なぞって消去">
+            <span class="tool-ico">⌫</span>
+            <span class="tool-lbl">消しゴム</span>
+          </button>
+          <button type="button" class="tool-btn" data-tool="pan" title="キャンバスを移動">
+            <span class="tool-ico">✋</span>
+            <span class="tool-lbl">移動</span>
+          </button>
+
+          <div class="dock-divider"></div>
+
+          <button type="button" id="btn-undo" class="tool-btn" title="元に戻す (Ctrl+Z)" disabled>
+            <span class="tool-ico">↶</span>
+            <span class="tool-lbl">戻す</span>
+          </button>
+          <button type="button" id="btn-redo" class="tool-btn" title="やり直す (Ctrl+Shift+Z)" disabled>
+            <span class="tool-ico">↷</span>
+            <span class="tool-lbl">進む</span>
+          </button>
+
+          <div class="dock-divider"></div>
+
+          <button
+            type="button"
+            id="btn-pencil-only"
+            class="tool-btn toggle-btn"
+            title="オンにすると指はスクロール専用・Apple Pencilのみで描画します"
+            aria-pressed="false"
+          >
+            <span class="tool-ico">✏</span>
+            <span class="tool-lbl">Pencil専用</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Right Panel: Style, Thickness, Color, Position Inspector -->
+      <aside id="right-panel" class="side-panel right-panel">
+        <div class="panel-header">
+          <h2>太さ・色・位置</h2>
+          <button id="btn-close-right" class="icon-btn mobile-only" aria-label="閉じる">✕</button>
+        </div>
+
+        <div class="panel-scroll">
+          <div class="selection-banner">
+            <span id="selection-status">未選択（新規ペン設定）</span>
+            <div class="quick-select-row">
+              <button id="btn-select-all" type="button" class="btn-mini">すべて選択</button>
+              <button id="btn-select-same-color" type="button" class="btn-mini">同色を選択</button>
+              <button id="btn-deselect" type="button" class="btn-mini">解除</button>
+            </div>
+          </div>
+
+          <!-- Stroke Width -->
+          <div class="control-row">
+            <div class="row-head">
+              <label for="insp-stroke-width">線の太さ</label>
+              <div class="stepper">
+                <button id="btn-width-minus" type="button" class="step-btn" title="-0.5">-0.5</button>
+                <span id="val-insp-width" class="val-badge">3.0px</span>
+                <button id="btn-width-plus" type="button" class="step-btn" title="+0.5">+0.5</button>
+              </div>
+            </div>
+            <input id="insp-stroke-width" type="range" min="0.5" max="28" step="0.5" value="3.0" />
+            <p id="vtracer-width-hint" class="hint-text hidden">
+              VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「ストローク線」モードがおすすめです。
+            </p>
+          </div>
+
+          <!-- Ink Swatches & Color Picker -->
+          <div class="control-group">
+            <div class="row-head">
+              <label class="group-label">インクの色</label>
+              <input id="insp-color-picker" type="color" value="#1a1a2e" />
+            </div>
+            <div class="swatch-grid" id="color-swatches">
+              <button type="button" class="swatch active" data-color="#1a1a2e" style="background:#1a1a2e" title="黒インク"></button>
+              <button type="button" class="swatch" data-color="#1d3557" style="background:#1d3557" title="ネイビー"></button>
+              <button type="button" class="swatch" data-color="#2563eb" style="background:#2563eb" title="ブルー"></button>
+              <button type="button" class="swatch" data-color="#dc2626" style="background:#dc2626" title="レッド"></button>
+              <button type="button" class="swatch" data-color="#15803d" style="background:#15803d" title="グリーン"></button>
+              <button type="button" class="swatch" data-color="#ea580c" style="background:#ea580c" title="オレンジ"></button>
+              <button type="button" class="swatch" data-color="#7c3aed" style="background:#7c3aed" title="パープル"></button>
+              <button type="button" class="swatch" data-color="#facc15" style="background:#facc15" title="イエロー"></button>
+            </div>
+          </div>
+
+          <!-- Opacity -->
+          <div class="control-row">
+            <div class="row-head">
+              <label for="insp-opacity">不透明度</label>
+              <span id="val-insp-opacity" class="val-badge">100%</span>
+            </div>
+            <input id="insp-opacity" type="range" min="10" max="100" step="5" value="100" />
+          </div>
+
+          <!-- Detected Colors Legend -->
+          <div id="detected-colors-section" class="control-group hidden">
+            <label class="group-label">抽出されたインク色 (タップで選択)</label>
+            <div id="detected-colors-list" class="detected-colors-list"></div>
+          </div>
+
+          <!-- Object Actions -->
+          <div class="control-group">
+            <label class="group-label">選択オブジェクト操作</label>
+            <div class="action-grid">
+              <button id="btn-duplicate" type="button" class="btn btn-ghost" disabled>📋 複製</button>
+              <button id="btn-delete" type="button" class="btn btn-danger" disabled>🗑 削除</button>
+              <button id="btn-bring-front" type="button" class="btn btn-ghost" disabled>⬆ 最前面</button>
+              <button id="btn-send-back" type="button" class="btn btn-ghost" disabled>⬇ 最背面</button>
+            </div>
+            <div class="nudge-pad" title="選択要素を4pxずつ微調整">
+              <button type="button" class="nudge-btn" data-dx="0" data-dy="-6" disabled>▲</button>
+              <div class="nudge-mid">
+                <button type="button" class="nudge-btn" data-dx="-6" data-dy="0" disabled>◀</button>
+                <span class="nudge-center">位置微調整</span>
+                <button type="button" class="nudge-btn" data-dx="6" data-dy="0" disabled>▶</button>
+              </div>
+              <button type="button" class="nudge-btn" data-dx="0" data-dy="6" disabled>▼</button>
+            </div>
+          </div>
+
+          <!-- Pen Options -->
+          <div class="control-group">
+            <label class="group-label">Apple Pencil / 描画設定</label>
+            <label class="check-item">
+              <input id="opt-pressure" type="checkbox" checked />
+              <span>筆圧で太さに自然な強弱をつける</span>
+            </label>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Saved Notes Drawer -->
+  <div id="notes-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="保存済みノート">
+    <div class="drawer-backdrop" data-close-drawer></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3>📚 保存済みノート (PC ⇔ iPad)</h3>
+        <button id="btn-close-notes" class="icon-btn" aria-label="閉じる">✕</button>
+      </div>
+      <p class="drawer-desc">
+        PCで変換して保存したノートを、同じWi-Fi上のiPadから開いて続きを書けます。
+      </p>
+      <div class="drawer-actions">
+        <button id="btn-save-new-note" class="btn btn-primary full-width">＋ 現在のノートを新規保存</button>
+      </div>
+      <div id="notes-list" class="notes-list"></div>
+    </div>
+  </div>
+
+  <!-- iPad QR Modal -->
+  <div id="qr-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="iPadで開く">
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>📱 iPad・タブレットで続きを編集</h3>
+        <button id="btn-close-qr" class="icon-btn" aria-label="閉じる">✕</button>
+      </div>
+      <div class="qr-body">
+        <div id="qr-container" class="qr-box">読み込み中...</div>
+        <div class="url-copy-row">
+          <input id="lan-url-input" type="text" readonly value="" />
+          <button id="btn-copy-url" class="btn btn-primary">コピー</button>
+        </div>
+        <ol class="qr-steps">
+          <li>PCとiPadを同じWi-Fiに接続します。</li>
+          <li>iPadのカメラで上のQRコードを読み取り、Safariで開きます。</li>
+          <li>PCで変換後に「💾 保存」を押すと、iPad側の「📚 ノート一覧」から開いてApple Pencilで追記できます。</li>
+        </ol>
+        <p class="qr-note">※接続できない場合はWindowsファイアウォールでPython/ポート8000の通信を許可してください。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
