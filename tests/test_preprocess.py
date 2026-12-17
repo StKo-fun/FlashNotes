@@ -459,3 +459,35 @@ def test_angled_spine_segmented_arch_and_1px_circuit_wires() -> None:
     # Must be vivid & darker/legible on white (not pale cream with b_val > 140)
     assert r_val > g_val > b_val
     assert b_val < 110
+
+
+def test_jpeg_420_small_colored_kanji_holes_and_ruled_line_crossings() -> None:
+    """Small JPEG-compressed colored characters keep interior holes open and crossing strokes survive line removal."""
+    w, h = 900, 650
+    img = np.full((h, w, 3), 252, dtype=np.uint8)
+    for y in range(90, 580, 48):
+        cv2.line(img, (30, y), (870, y), (224, 226, 229), 1)
+    # Dark pen text so notebook enters dark-pen lined mode
+    cv2.putText(img, "Circuit Analysis", (80, 130), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (28, 28, 32), 3, cv2.LINE_AA)
+    # Lightly written vertical/diagonal character stroke (gray ~206) crossing ruled line at y=234
+    cv2.line(img, (260, 218), (272, 250), (204, 205, 208), 2, cv2.LINE_AA)
+    # Tiny 14x16 orange box-with-crossbar (like small orange kanji '日'/'時')
+    cv2.rectangle(img, (520, 310), (533, 326), (55, 145, 232), 2)
+    cv2.line(img, (520, 318), (533, 318), (55, 145, 232), 2)
+
+    # Encode as real JPEG (4:2:0 chroma subsampling smears chroma into the 5x6 interior white holes!)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", color_mode="color", remove_lines=True, auto_crop=False, auto_deskew=False),
+    )
+    s = res.hi_scale
+    # Upper and lower counters inside tiny JPEG orange glyph must stay open (0), while border is ink (255)
+    assert res.hi_ink_mask[314 * s, 526 * s] == 0
+    assert res.hi_ink_mask[322 * s, 526 * s] == 0
+    assert res.hi_ink_mask[310 * s, 526 * s] == 255
+    # Crossing light stroke at y=234 survives while bare ruled line at x=700 vanishes
+    assert np.sum(res.ink_mask[231:238, 262:271] > 0) >= 6
+    assert np.sum(res.ink_mask[231:238, 680:780] > 0) == 0

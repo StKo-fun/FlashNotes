@@ -15,9 +15,9 @@ from skimage.filters import threshold_sauvola
 QualityMode = Literal["high", "balanced", "pencil"]
 
 _QUALITY_MAX_DIM: dict[str, int] = {
-    "high": 2400,
-    "pencil": 2200,
-    "balanced": 1800,
+    "high": 3000,
+    "pencil": 2600,
+    "balanced": 1900,
 }
 
 
@@ -491,8 +491,15 @@ def _suppress_ruled_lines_with_meta(normalized_bgr: np.ndarray) -> tuple[np.ndar
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
     r15_prot = cv2.GaussianBlur(gf, (0, 0), 1.5) - gf
+    lf2_p = np.hstack([gf[:, :2], gf[:, :-2]])
+    rt2_p = np.hstack([gf[:, 2:], gf[:, -2:]])
+    lf3_p = np.hstack([gf[:, :3], gf[:, :-3]])
+    rt3_p = np.hstack([gf[:, 3:], gf[:, -3:]])
+    h_curv_p = np.maximum(0.5 * (lf2_p + rt2_p) - gf, 0.5 * (lf3_p + rt3_p) - gf)
     dark_ink = (
-        (gf <= 196.0) | ((gf <= 220.0) & (r15_prot >= 7.0)) | (chroma >= 12.0)
+        (gf <= 200.0)
+        | ((gf <= 220.0) & ((r15_prot >= 7.0) | (h_curv_p >= 7.5)))
+        | (chroma >= 12.0)
     ).astype(np.uint8) * 255
     prot_dark = cv2.dilate(dark_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
 
@@ -566,22 +573,45 @@ def _suppress_ruled_lines_with_meta(normalized_bgr: np.ndarray) -> tuple[np.ndar
         )
 
         if has_dark_pen:
-            # Proven spotless curved-safe cleaner for dark/color pen lined notebooks while sparing 1px circuit wires
-            faint = ((gray > 200) & (gray < 252) & (chroma < 15.0) & (prot_dark == 0)).astype(np.uint8) * 255
-            bh_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
+            # Curved-safe cleaner + gutter-stub extension, while sparing vertical/curved kanji crossings
+            faint = ((gray > 200) & (gray < 252) & (chroma < 14.5) & (prot_dark == 0)).astype(np.uint8) * 255
+            bh_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (17, 1)))
             th_full = cv2.dilate(bh_full, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
             hl = cv2.morphologyEx(
-                th_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(45, w // 24), 1))
+                th_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(42, w // 25), 1))
             )
             hl = cv2.dilate(hl, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
 
-            bv_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15)))
+            if has_h_lines:
+                hl_zone = cv2.dilate(
+                    hl_band,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, (max(161, int(w * 0.18) | 1), 11)),
+                    iterations=1,
+                )
+                stub_cand = np.where((hl_zone > 0) & (th_full > 0), np.uint8(255), np.uint8(0))
+                hl_stub = cv2.morphologyEx(
+                    stub_cand,
+                    cv2.MORPH_OPEN,
+                    cv2.getStructuringElement(cv2.MORPH_RECT, (max(19, w // 55), 1)),
+                )
+                hl_stub = cv2.dilate(hl_stub, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+                hl = cv2.bitwise_or(hl, hl_stub)
+
+            bv_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 17)))
             tv_full = cv2.dilate(bv_full, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
             vl = cv2.morphologyEx(
-                tv_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(45, h // 24)))
+                tv_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(42, h // 25)))
             )
             vl = cv2.dilate(vl, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
-            erase = ((hl > 0) | (vl > 0)) & (prot_dark == 0)
+
+            up3 = np.vstack([gf[:3, :], gf[:-3, :]])
+            dn3 = np.vstack([gf[3:, :], gf[-3:, :]])
+            up4 = np.vstack([gf[:4, :], gf[:-4, :]])
+            dn4 = np.vstack([gf[4:, :], gf[-4:, :]])
+            has_dark_vert_nb = (np.minimum(up3, up4) < 210.0) | (np.minimum(dn3, dn4) < 210.0)
+            h_curv2 = 0.5 * (lf2_p + rt2_p) - gf
+            keep_cross = (gf <= 218.0) & ((h_curv2 >= 6.8) | has_dark_vert_nb)
+            erase = ((hl > 0) | (vl > 0)) & (prot_dark == 0) & (~keep_cross)
         else:
             # Pure faint-pencil lined notebook: ridge-selective line removal with crossing protection
             cand_soft = (
@@ -631,9 +661,9 @@ def _choose_supersample_scale(w: int, h: int, quality_mode: QualityMode) -> int:
     if quality_mode in ("high", "pencil"):
         if min(w, h) <= 1250 and max(w, h) <= 1750:
             return 4
-        if max(w, h) <= 2100:
+        if max(w, h) <= 2200:
             return 3
-        if max(w, h) <= 2800:
+        if max(w, h) <= 3200:
             return 2
         return 1
     return 2 if max(w, h) <= 2400 else 1
@@ -764,8 +794,11 @@ def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray
             if bw >= int(0.18 * w):
                 out[y1:, x0:x1] = 0
             continue
-        # Curved outer-bottom printed ruled line arch (wide, thin horizontal strand)
-        if y0 >= int(0.885 * h) and bw >= int(0.10 * w) and bh <= int(0.032 * h) and (area / max(1, bw)) <= 4.0 * hi_scale:
+        # Curved outer-bottom printed ruled line arch & segmented bottom footer rule
+        if y0 >= int(0.885 * h) and (
+            (bw >= int(0.10 * w) and bh <= int(0.032 * h) and (area / max(1, bw)) <= 4.0 * hi_scale)
+            or (y0 >= int(0.895 * h) and bw >= int(0.022 * w) and bw >= 5.5 * bh and bh <= 5 * hi_scale)
+        ):
             out[labels == cid] = 0
             continue
         if y1 <= int(0.08 * h) and bw >= int(0.35 * w) and bh <= int(0.085 * h):
@@ -929,18 +962,20 @@ def _cluster_hue_and_build_hi_layers(
         enhanced[mask_1x > 0] = bgr_val
         return [(hex_col, mask_1x)], [(hex_col, smooth_hi)], [hex_col], enhanced
 
-    # Hue-Angle Pen Clustering on core chromatic pixels
+    # Hue-Angle Pen Clustering on core chromatic pixels (luminance-aware so dark black ink never splits into false navy)
     n_pixels = len(ys)
-    neutral_sel_1x = ink_chroma < 13.5
+    ink_lum = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2GRAY)[ys, xs].astype(np.float32)
+    min_ch_col = np.where(ink_lum < 95.0, 24.0, np.where(ink_lum < 140.0, 18.0, 15.0))
+    neutral_sel_1x = ink_chroma < (min_ch_col - 1.5)
     n_neutral = int(np.sum(neutral_sel_1x))
     has_neutral = n_neutral >= max(10, int(n_pixels * 0.005))
 
     max_total = int(np.clip(options.max_colors, 2, 8))
     k_chroma_max = max(1, max_total - (1 if has_neutral else 0))
 
-    core_sel_1x = ink_chroma >= 15.0
+    core_sel_1x = ink_chroma >= min_ch_col
     if int(np.sum(core_sel_1x)) < 12:
-        core_sel_1x = ink_chroma >= 10.5
+        core_sel_1x = ink_chroma >= np.where(ink_lum < 105.0, 21.0, 11.5)
 
     cy, cx = ys[core_sel_1x], xs[core_sel_1x]
     c_ch = np.maximum(chroma_1x[cy, cx], 1e-4)
@@ -1027,10 +1062,13 @@ def _cluster_hue_and_build_hi_layers(
             cluster_ch = c_ch[sel]
             ch_cut = float(np.percentile(cluster_ch, 50))
             core_bgr = cluster_bgr[cluster_ch >= ch_cut]
-            rep_bgr = np.clip(
+            rep_bgr_raw = np.clip(
                 np.median(core_bgr if len(core_bgr) > 0 else cluster_bgr, axis=0), 0, 255
             ).astype(np.uint8)
-            rep_bgr = _enhance_chromatic_bgr(rep_bgr)
+            raw_lum = 0.114 * float(rep_bgr_raw[0]) + 0.587 * float(rep_bgr_raw[1]) + 0.299 * float(rep_bgr_raw[2])
+            if has_neutral and raw_lum < 75.0 and int(np.max(rep_bgr_raw)) < 112 and ch_cut < 28.0:
+                continue
+            rep_bgr = _enhance_chromatic_bgr(rep_bgr_raw)
             surviving_units.append(centers[cid].astype(np.float32))
             surviving_hex.append(_bgr_to_hex(rep_bgr))
 
@@ -1050,7 +1088,18 @@ def _cluster_hue_and_build_hi_layers(
     enhanced = np.full_like(normalized_bgr, 255)
 
     hi_active = hi_mask > 0
-    is_chroma_hi = (chroma_hi >= 15.5) | ((chroma_hi >= 7.5) & (up_gray > 140.0))
+    if not surviving_units:
+        is_chroma_hi = np.zeros_like(hi_active)
+    else:
+        is_chroma_hi = ((up_gray >= 145.0) & (chroma_hi >= 12.5)) | ((up_gray >= 105.0) & (chroma_hi >= 18.0)) | (chroma_hi >= 24.0)
+    if surviving_units and np.any(hi_active):
+        nl_c, lbl_c, stats_c, _ = cv2.connectedComponentsWithStats(hi_mask, connectivity=8)
+        if nl_c > 1:
+            areas_c = np.maximum(stats_c[:, cv2.CC_STAT_AREA], 1)
+            chr_counts = np.bincount(lbl_c[hi_active & is_chroma_hi], minlength=nl_c)
+            promote = np.zeros(nl_c, dtype=bool)
+            promote[1:] = (chr_counts[1:] / areas_c[1:]) >= 0.28
+            is_chroma_hi = is_chroma_hi | promote[lbl_c]
 
     if has_neutral:
         neut_hi_raw = np.where(hi_active & (~is_chroma_hi), np.uint8(255), np.uint8(0))
@@ -1172,17 +1221,18 @@ def extract_supersampled_ink(
         chroma_hi = chroma_1x
         valid_bg_hi = bg_gray >= 95.0
 
-    # Asymmetric dead-zone sub-pixel PSF restoration for low-res pages
-    low_res_boost = float(np.clip((1250.0 - float(min(w, h))) / 450.0, 0.0, 1.0))
-    if low_res_boost > 0.02:
-        psf_blur = cv2.GaussianBlur(up_gray, (0, 0), 0.72 * hi_scale)
+    # Universal sub-pixel PSF valley deconvolution separates narrow counters & crisps thin strokes
+    low_res_boost = float(np.clip((1550.0 - float(min(w, h))) / 550.0, 0.0, 1.0))
+    if hi_scale >= 2:
+        psf_blur = cv2.GaussianBlur(up_gray, (0, 0), 0.62 * hi_scale)
         detail = up_gray - psf_blur
-        pos_valley_restore = np.maximum(detail, 0.0) * (0.95 * low_res_boost)
-        in_real_stroke = up_raw < (paper_med - max(15.0, 5.2 * paper_std))
-        neg_stroke_restore = np.where(
-            in_real_stroke, np.minimum(detail, 0.0) * (0.65 * low_res_boost), 0.0
-        )
-        work_gray = np.clip(up_gray + pos_valley_restore + neg_stroke_restore, 0.0, 255.0)
+        dead_psf = 1.1 * paper_std
+        valley_gain = 0.72 + 0.35 * low_res_boost
+        ridge_gain = 0.38 + 0.30 * low_res_boost
+        pos_valley = np.where(detail > dead_psf, (detail - dead_psf) * valley_gain, 0.0)
+        in_real_stroke = (detail < -dead_psf) & (up_raw < (paper_med - max(12.0, 4.4 * paper_std)))
+        neg_stroke = np.where(in_real_stroke, (detail + dead_psf) * ridge_gain, 0.0)
+        work_gray = np.clip(up_gray + pos_valley + neg_stroke, 0.0, 255.0).astype(np.float32)
     else:
         work_gray = up_gray
 
@@ -1191,10 +1241,11 @@ def extract_supersampled_ink(
 
     # 1. Multi-Scale Valley-Preserving Ridge + Sharp Faint-Pencil Hysteresis
     t_seed = float(np.clip(160.0 + sens * 0.76 + adj * 8.0, 125.0, 228.0))
-    t_weak = min(238.0, t_seed + 22.0)
-    solid_core_t = float(np.clip(110.0 + sens * 0.60 + adj * 7.0, 80.0, 175.0))
-    delta_strong = max(4.5, 17.0 - sens * 0.12 - adj * 1.5)
-    delta_weak = max(2.5, delta_strong * 0.58)
+    t_weak = min(236.0, t_seed + 19.0)
+    solid_core_t = float(np.clip(92.0 + sens * 0.46 + adj * 8.0, 65.0, 150.0))
+    outer_halo_floor = -2.2 - adj * 0.6
+    delta_strong = max(4.5, 16.5 - sens * 0.12 - adj * 1.5)
+    delta_weak = max(2.4, delta_strong * 0.56)
 
     if options.quality_mode == "pencil":
         t_seed = min(232.0, t_seed + 14.0)
@@ -1202,42 +1253,85 @@ def extract_supersampled_ink(
         delta_strong *= 0.72
         delta_weak *= 0.72
 
-    g_fine = cv2.GaussianBlur(work_gray, (0, 0), 0.85 * hi_scale) - work_gray
+    g_ultra = cv2.GaussianBlur(up_raw, (0, 0), 0.52 * hi_scale) - up_raw
+    g_fine = cv2.GaussianBlur(work_gray, (0, 0), 0.88 * hi_scale) - work_gray
     g_med = cv2.GaussianBlur(work_gray, (0, 0), 1.50 * hi_scale) - work_gray
     g_wide = cv2.GaussianBlur(work_gray, (0, 0), 3.10 * hi_scale) - work_gray
 
-    is_dark_pen_lined = has_ruled_lines and (dark_core_frac >= 0.20) and (options.quality_mode != "pencil")
-    g_diff = np.maximum(g_med, 1.12 * g_fine) if is_dark_pen_lined else np.maximum(g_med, 1.22 * g_fine)
+    # 4-axis 1-native-px valley/saddle guard keeps counters & inter-stroke gaps wide open
+    d = hi_scale
+    pad_raw = np.pad(up_raw, d, mode="edge")
+    ur_l = pad_raw[d : d + hi_h, :hi_w]
+    ur_r = pad_raw[d : d + hi_h, 2 * d : 2 * d + hi_w]
+    ur_u = pad_raw[:hi_h, d : d + hi_w]
+    ur_d = pad_raw[2 * d : 2 * d + hi_h, d : d + hi_w]
+    ur_ul = pad_raw[:hi_h, :hi_w]
+    ur_dr = pad_raw[2 * d : 2 * d + hi_h, 2 * d : 2 * d + hi_w]
+    ur_ur = pad_raw[:hi_h, 2 * d : 2 * d + hi_w]
+    ur_dl = pad_raw[2 * d : 2 * d + hi_h, :hi_w]
+    v_saddle = np.maximum(
+        np.maximum(np.minimum(up_raw - ur_l, up_raw - ur_r), np.minimum(up_raw - ur_u, up_raw - ur_d)),
+        np.maximum(np.minimum(up_raw - ur_ul, up_raw - ur_dr), np.minimum(up_raw - ur_ur, up_raw - ur_dl)),
+    )
+    is_valley_gap = (g_ultra < 1.0) & (
+        ((v_saddle >= 5.0) & (up_raw > 85.0)) | ((v_saddle >= 2.4) & (g_ultra < -0.5) & (up_raw > 110.0))
+    )
+    in_stroke_edge = (~is_valley_gap) & (
+        (up_raw < solid_core_t) | (g_ultra >= outer_halo_floor) | ((v_saddle <= 0.0) & (up_raw < t_seed - 12.0))
+    )
 
-    strong_dark = ((g_diff >= delta_strong) & (work_gray < t_seed)) | (work_gray < solid_core_t)
-    weak_dark = (g_diff >= delta_weak) & (work_gray < t_weak)
+    is_dark_pen_lined = has_ruled_lines and (dark_core_frac >= 0.20) and (options.quality_mode != "pencil")
+    g_diff = np.maximum(g_med, 1.15 * g_fine) if is_dark_pen_lined else np.maximum(g_med, 1.24 * g_fine)
+
+    strong_dark = in_stroke_edge & (((g_diff >= delta_strong) & (work_gray < t_seed)) | (work_gray < solid_core_t))
+    weak_dark = in_stroke_edge & (g_diff >= delta_weak) & (work_gray < t_weak)
+
+    hk = (5 if is_dark_pen_lined else 7) * hi_scale + 1
+    near_dark_halo = (
+        cv2.dilate(
+            ((up_raw < 176.0).astype(np.uint8) * 255),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)),
+        )
+        > 0
+    )
+    raw_faint_ceil = min(229.0, paper_med - max(14.5, 5.0 * paper_std))
+    eff_std = paper_std * (1.0 + 0.45 * (contrast_gain - 1.0))
+    sens_scale = float(np.clip(1.18 - (sens / 100.0) * 0.36, 0.78, 1.25))
+    f_fine_min = max(4.8, 2.05 * eff_std) * sens_scale
+    f_med_min = max(8.0, 2.90 * eff_std) * sens_scale
+    wide_pos = np.maximum(g_wide, 1.0)
 
     if is_dark_pen_lined:
-        sharp_wire_weak = (
-            (g_fine >= delta_weak * 1.05)
-            & (g_fine >= 0.44 * np.maximum(g_wide, 1.0))
-            & (work_gray < min(232.0, t_weak + 10.0))
+        not_gutter = np.ones((hi_h, hi_w), dtype=bool)
+        if w > h * 1.05:
+            not_gutter[:, int(0.465 * hi_w) : int(0.535 * hi_w)] = False
+        strong_faint_lined = (
+            (~is_valley_gap)
+            & not_gutter
+            & (~near_dark_halo)
+            & (g_ultra >= 0.6)
+            & (g_fine >= max(5.6, f_fine_min * 1.15))
+            & (g_med >= max(8.8, f_med_min * 1.0))
+            & (g_fine >= 0.50 * wide_pos)
+            & (up_raw < min(221.0, raw_faint_ceil))
             & valid_bg_hi
         )
-        weak_dark = weak_dark | sharp_wire_weak
-
-    if not is_dark_pen_lined:
-        hk = 7 * hi_scale + 1
-        near_dark_halo = (
-            cv2.dilate(
-                ((up_raw < 182.0).astype(np.uint8) * 255),
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)),
-            )
-            > 0
+        sharp_wire_weak = (
+            (~is_valley_gap)
+            & not_gutter
+            & (g_ultra >= outer_halo_floor)
+            & (g_fine >= delta_weak * 1.02)
+            & (g_fine >= 0.45 * wide_pos)
+            & (work_gray < min(228.0, t_weak + 8.0))
+            & valid_bg_hi
         )
-        raw_faint_ceil = min(229.0, paper_med - max(15.5, 5.4 * paper_std))
-        eff_std = paper_std * (1.0 + 0.45 * (contrast_gain - 1.0))
-        sens_scale = float(np.clip(1.18 - (sens / 100.0) * 0.36, 0.78, 1.25))
-        f_fine_min = max(5.2, 2.15 * eff_std) * sens_scale
-        f_med_min = max(8.8, 3.10 * eff_std) * sens_scale
-        wide_pos = np.maximum(g_wide, 1.0)
+        strong_dark = strong_dark | strong_faint_lined
+        weak_dark = weak_dark | sharp_wire_weak
+    else:
         strong_faint = (
-            (g_fine >= f_fine_min)
+            (~is_valley_gap)
+            & (g_ultra >= 0.1)
+            & (g_fine >= f_fine_min)
             & (g_med >= f_med_min)
             & (g_fine >= 0.40 * wide_pos)
             & (up_raw < raw_faint_ceil)
@@ -1245,7 +1339,9 @@ def extract_supersampled_ink(
             & valid_bg_hi
         )
         weak_faint = (
-            (g_fine >= f_fine_min * 0.65)
+            (~is_valley_gap)
+            & (g_ultra >= outer_halo_floor)
+            & (g_fine >= f_fine_min * 0.65)
             & (g_fine >= 0.35 * wide_pos)
             & (up_raw < min(236.0, raw_faint_ceil + 6.0))
             & valid_bg_hi
@@ -1290,19 +1386,52 @@ def extract_supersampled_ink(
             keep_cc[0] = False
             hi_mask = np.where(keep_cc[labels], np.uint8(255), np.uint8(0))
 
-    # 2. Colored Ink Local-Ridge Hysteresis (recovers faint yellow/orange while preserving kanji gaps)
+    # 2. Colored Ink Luma-Inflection-Guided Ridge Hysteresis (recovers faint orange/yellow while keeping tiny kanji counters open)
     if options.color_mode == "color":
         ch_mean = cv2.GaussianBlur(chroma_hi, (0, 0), 1.5 * hi_scale)
+        ch_fine = chroma_hi - cv2.GaussianBlur(chroma_hi, (0, 0), 0.95 * hi_scale)
         ch_diff = chroma_hi - ch_mean
         ch_seed_min = max(8.5, 14.8 - sens * 0.08)
         ch_weak_min = max(6.2, ch_seed_min * 0.68)
 
+        normal_col_zone = up_gray < 239.0
+        pastel_col_zone = (up_gray >= 239.0) & (up_gray < 251.5)
         strong_col = (
-            (((ch_diff >= 2.2) & (chroma_hi >= ch_seed_min)) | (chroma_hi >= 38.0))
-            & (up_gray < 250.0)
+            (~is_valley_gap)
             & valid_bg_hi
+            & (
+                (
+                    normal_col_zone
+                    & (g_ultra >= (-0.9 - adj * 0.4))
+                    & (g_fine >= 1.3)
+                    & (((ch_diff >= 1.6) & (chroma_hi >= ch_seed_min)) | ((chroma_hi >= 22.0) & (g_fine >= 2.3)))
+                )
+                | (
+                    pastel_col_zone
+                    & (ch_fine >= 2.4)
+                    & (ch_diff >= 2.4)
+                    & (chroma_hi >= max(14.0, ch_seed_min))
+                )
+            )
         )
-        weak_col = ((ch_diff >= 1.1) & (chroma_hi >= ch_weak_min)) & (up_gray < 251.5) & valid_bg_hi
+        weak_col = (
+            (~is_valley_gap)
+            & valid_bg_hi
+            & (
+                (
+                    normal_col_zone
+                    & (g_ultra >= (-1.4 - adj * 0.4))
+                    & (g_fine >= 0.45)
+                    & (((ch_diff >= 0.8) & (chroma_hi >= ch_weak_min)) | ((chroma_hi >= 16.0) & (g_fine >= 0.9)))
+                )
+                | (
+                    pastel_col_zone
+                    & (ch_fine >= 1.2)
+                    & (ch_diff >= 1.2)
+                    & (chroma_hi >= max(10.5, ch_weak_min))
+                )
+            )
+        )
         col_mask_hi = _hysteresis_reconstruct(strong_col, weak_col)
         hi_mask = cv2.bitwise_or(hi_mask, col_mask_hi)
 

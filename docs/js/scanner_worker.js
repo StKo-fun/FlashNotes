@@ -1134,9 +1134,22 @@ function suppressRuledLinesWithMeta(rgba, w, h) {
 
   const r15Prot = gaussianBlurFloat(gf, w, h, 1.5);
   const darkInk = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const ridge15 = r15Prot[i] - gf[i];
-    darkInk[i] = gf[i] <= 196 || (gf[i] <= 220 && ridge15 >= 7.0) || chroma[i] >= 12 ? 255 : 0;
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = r + x;
+      const ridge15 = r15Prot[i] - gf[i];
+      const hCurv = Math.max(
+        0.5 * (gf[r + clamp(x - 2, 0, w - 1)] + gf[r + clamp(x + 2, 0, w - 1)]) - gf[i],
+        0.5 * (gf[r + clamp(x - 3, 0, w - 1)] + gf[r + clamp(x + 3, 0, w - 1)]) - gf[i]
+      );
+      darkInk[i] =
+        gf[i] <= 200 ||
+        (gf[i] <= 220 && (ridge15 >= 7.0 || hCurv >= 7.5)) ||
+        chroma[i] >= 12.0
+          ? 255
+          : 0;
+    }
   }
   const protDark = morphRectU8(darkInk, w, h, 2, 2, true);
 
@@ -1228,23 +1241,55 @@ function suppressRuledLinesWithMeta(rgba, w, h) {
     }
     const hasDarkPen = coreTotal >= 40 && coreDark / coreTotal >= 0.18;
     if (hasDarkPen) {
+      // Full-page curved ruled-line cleaner + gutter-stub extension, while sparing vertical/curved kanji crossings
       const faint = new Uint8Array(n);
       for (let i = 0; i < n; i++) {
-        faint[i] = gf[i] > 200 && gf[i] < 252 && chroma[i] < 15 && protDark[i] === 0 ? 255 : 0;
+        faint[i] = gf[i] > 200 && gf[i] < 252 && chroma[i] < 14.5 && protDark[i] === 0 ? 255 : 0;
       }
-      const hlOpenRx = Math.max(22, Math.floor(Math.max(45, Math.floor(w / 24)) / 2));
-      const vlOpenRy = Math.max(22, Math.floor(Math.max(45, Math.floor(h / 24)) / 2));
-      const hl = morphRectU8(
-        morphOpenRectU8(morphRectU8(morphCloseRectU8(faint, w, h, 7, 0), w, h, 0, 1, true), w, h, hlOpenRx, 0),
-        w, h, 0, 1, true
-      );
+      const hlOpenRx = Math.max(20, Math.floor(Math.max(42, Math.floor(w / 25)) / 2));
+      const vlOpenRy = Math.max(20, Math.floor(Math.max(42, Math.floor(h / 25)) / 2));
+      const closedH = morphRectU8(morphCloseRectU8(faint, w, h, 8, 0), w, h, 0, 1, true);
+      const hlFull = morphRectU8(morphOpenRectU8(closedH, w, h, hlOpenRx, 0), w, h, 0, 1, true);
+
+      // Catch shorter 20-45px curved ruled-line end-stubs along verified ruled-line rows (e.g. near center spine)
+      const hlZone = hasHLines
+        ? morphRectU8(hlBand, w, h, Math.max(80, Math.floor(w * 0.09)), 5, true)
+        : null;
+      let hlStub = null;
+      if (hlZone) {
+        const stubCand = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          if (hlZone[i] > 0 && closedH[i] > 0) stubCand[i] = 255;
+        }
+        hlStub = morphRectU8(morphOpenRectU8(stubCand, w, h, Math.max(9, Math.floor(w / 110)), 0), w, h, 0, 1, true);
+      }
+
       const vl = morphRectU8(
-        morphOpenRectU8(morphRectU8(morphCloseRectU8(faint, w, h, 0, 7), w, h, 1, 0, true), w, h, 0, vlOpenRy),
+        morphOpenRectU8(morphRectU8(morphCloseRectU8(faint, w, h, 0, 8), w, h, 1, 0, true), w, h, 0, vlOpenRy),
         w, h, 1, 0, true
       );
-      for (let i = 0; i < n; i++) {
-        if ((hl[i] > 0 || vl[i] > 0) && protDark[i] === 0) {
-          out[i * 4] = 255; out[i * 4 + 1] = 255; out[i * 4 + 2] = 255;
+
+      for (let y = 0; y < h; y++) {
+        const r = y * w;
+        const u3 = clamp(y - 3, 0, h - 1) * w;
+        const d3 = clamp(y + 3, 0, h - 1) * w;
+        const u4 = clamp(y - 4, 0, h - 1) * w;
+        const d4 = clamp(y + 4, 0, h - 1) * w;
+        for (let x = 0; x < w; x++) {
+          const i = r + x;
+          const onH = hlFull[i] > 0 || (hlStub !== null && hlStub[i] > 0);
+          if ((onH || vl[i] > 0) && protDark[i] === 0) {
+            const hCurv =
+              0.5 * (gf[r + clamp(x - 2, 0, w - 1)] + gf[r + clamp(x + 2, 0, w - 1)]) - gf[i];
+            const hasDarkVertNeighbor =
+              Math.min(gf[u3 + x], gf[u4 + x]) < 210 || Math.min(gf[d3 + x], gf[d4 + x]) < 210;
+            if (gf[i] <= 218 && (hCurv >= 6.8 || hasDarkVertNeighbor)) {
+              continue;
+            }
+            out[i * 4] = 255;
+            out[i * 4 + 1] = 255;
+            out[i * 4 + 2] = 255;
+          }
         }
       }
     } else {
@@ -1499,7 +1544,11 @@ function cleanCombinedComponents(hiMask, hiFlags, w, h, hiScale, cleanMargins, m
     ) {
       drop[cid] = 1; continue;
     }
-    if (y0 >= Math.floor(0.885 * h) && bw >= Math.floor(0.10 * w) && bh <= Math.floor(0.032 * h) && (area / Math.max(1, bw)) <= 4.0 * hiScale) {
+    if (
+      y0 >= Math.floor(0.885 * h) &&
+      ((bw >= Math.floor(0.10 * w) && bh <= Math.floor(0.032 * h) && (area / Math.max(1, bw)) <= 4.0 * hiScale) ||
+        (y0 >= Math.floor(0.895 * h) && bw >= Math.floor(0.022 * w) && bw >= 5.5 * bh && bh <= 5 * hiScale))
+    ) {
       drop[cid] = 1; continue;
     }
     if (y1 <= Math.floor(0.08 * h) && bw >= Math.floor(0.35 * w) && bh <= Math.floor(0.085 * h)) {
@@ -1518,7 +1567,8 @@ function cleanCombinedComponents(hiMask, hiFlags, w, h, hiScale, cleanMargins, m
     if (
       isLandscape &&
       ((cx >= 0.465 * w && cx <= 0.535 * w && bh >= Math.floor(0.11 * h) && bw <= Math.floor(0.022 * w) && bh >= 6.5 * bw) ||
-        (x0 >= Math.floor(0.435 * w) && x1 <= Math.floor(0.545 * w) && bh >= Math.floor(0.12 * h) && bw <= Math.floor(0.06 * w) && (area / Math.max(1, bh)) <= 20 * hiScale))
+        (x0 >= Math.floor(0.435 * w) && x1 <= Math.floor(0.545 * w) && bh >= Math.floor(0.12 * h) && bw <= Math.floor(0.06 * w) && (area / Math.max(1, bh)) <= 20 * hiScale) ||
+        (!hasCore[cid] && x0 >= Math.floor(0.43 * w) && x1 <= Math.floor(0.57 * w) && bw >= 3.2 * bh && bh <= 5 * hiScale && bw <= Math.floor(0.045 * w)))
     ) {
       drop[cid] = 1; continue;
     }
@@ -1705,20 +1755,25 @@ function clusterHueAndBuildLayers(
     return [{ color: hexCol, mask: hiMask, cc: precomputedCc }];
   }
 
-  // Separate neutral vs chromatic ink
+  // Separate neutral vs chromatic ink (luminance-aware so dark black ink aberration never splits into false navy)
   const neutralIdx = [];
   const coreChromaIdx = [];
   for (let k = 0; k < ys.length; k++) {
     const idx = ys[k] * w + xs[k];
     const c = chroma1x[idx];
-    if (c < 13.5) neutralIdx.push(idx);
-    if (c >= 15.0) coreChromaIdx.push(idx);
+    const p = idx * 4;
+    const lum1x = 0.299 * normalizedRgba[p] + 0.587 * normalizedRgba[p + 1] + 0.114 * normalizedRgba[p + 2];
+    const minChForColor = lum1x < 95 ? 24.0 : lum1x < 140 ? 18.0 : 15.0;
+    if (c < minChForColor - 1.5) neutralIdx.push(idx);
+    if (c >= minChForColor) coreChromaIdx.push(idx);
   }
   if (coreChromaIdx.length < 12) {
     coreChromaIdx.length = 0;
     for (let k = 0; k < ys.length; k++) {
       const idx = ys[k] * w + xs[k];
-      if (chroma1x[idx] >= 10.5) coreChromaIdx.push(idx);
+      const p = idx * 4;
+      const lum1x = 0.299 * normalizedRgba[p] + 0.587 * normalizedRgba[p + 1] + 0.114 * normalizedRgba[p + 2];
+      if (chroma1x[idx] >= (lum1x < 105 ? 21.0 : 11.5)) coreChromaIdx.push(idx);
     }
   }
 
@@ -1837,20 +1892,64 @@ function clusterHueAndBuildLayers(
       }
       rs.sort((a, b) => a - b); gs.sort((a, b) => a - b); bs.sort((a, b) => a - b);
       const m = Math.floor(rs.length / 2);
-      const [er, eg, eb] = enhanceChromaticRgb(rs[m] ?? 30, gs[m] ?? 30, bs[m] ?? 30);
+      const rawR = rs[m] ?? 30;
+      const rawG = gs[m] ?? 30;
+      const rawB = bs[m] ?? 30;
+      const rawLum = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
+      // Drop dark near-black camera chromatic-aberration clusters so black text stays unified
+      if (hasNeutral && rawLum < 75 && Math.max(rawR, rawG, rawB) < 112 && medCh < 28) {
+        continue;
+      }
+      const [er, eg, eb] = enhanceChromaticRgb(rawR, rawG, rawB);
       survivingUnits.push(centers[cid]);
       survivingHex.push(rgbToHex(er, eg, eb));
     }
   }
 
+  if (survivingUnits.length === 0) {
+    let hexCol = "#111827";
+    if (options.colorMode === "monochrome") {
+      const [mr, mg, mb] = hexToRgb(options.monoColor);
+      hexCol = rgbToHex(mr, mg, mb);
+    }
+    return [{ color: hexCol, mask: hiMask, cc: precomputedCc }];
+  }
+
   const layersMeta = [];
   const nHi = hiW * hiH;
+
+  // Component-level chroma coherence prevents 1px dark edge crumbs on small colored kanji
+  const isChromaPixel = new Uint8Array(nHi);
+  for (let i = 0; i < nHi; i++) {
+    if (hiMask[i] > 0 && (hiFlags[i] & bitChroma) !== 0) isChromaPixel[i] = 1;
+  }
+  if (precomputedCc && precomputedCc.numLabels > 1 && survivingUnits.length > 0) {
+    const compTot = new Int32Array(precomputedCc.numLabels);
+    const compChr = new Int32Array(precomputedCc.numLabels);
+    for (let i = 0; i < nHi; i++) {
+      const lbl = precomputedCc.labels[i];
+      if (lbl > 0) {
+        compTot[lbl]++;
+        if (isChromaPixel[i]) compChr[lbl]++;
+      }
+    }
+    const promoteComp = new Uint8Array(precomputedCc.numLabels);
+    for (let cid = 1; cid < precomputedCc.numLabels; cid++) {
+      if (compTot[cid] > 0 && compChr[cid] / compTot[cid] >= 0.28) {
+        promoteComp[cid] = 1;
+      }
+    }
+    for (let i = 0; i < nHi; i++) {
+      const lbl = precomputedCc.labels[i];
+      if (lbl > 0 && promoteComp[lbl]) isChromaPixel[i] = 1;
+    }
+  }
 
   if (hasNeutral) {
     const neutHiRaw = new Uint8Array(nHi);
     let cntN = 0;
     for (let i = 0; i < nHi; i++) {
-      if (hiMask[i] > 0 && (hiFlags[i] & bitChroma) === 0) { neutHiRaw[i] = 255; cntN++; }
+      if (hiMask[i] > 0 && isChromaPixel[i] === 0) { neutHiRaw[i] = 255; cntN++; }
     }
     if (cntN > 0) {
       layersMeta.push({ lum: 0, negCnt: -cntN, color: "#111827", mask: neutHiRaw });
@@ -1868,7 +1967,7 @@ function clusterHueAndBuildLayers(
       for (let hx = 0; hx < hiW; hx++) {
         const i = rowHi + hx;
         if (hiMask[i] === 0) continue;
-        if (hasNeutral && (hiFlags[i] & bitChroma) === 0) continue;
+        if (hasNeutral && isChromaPixel[i] === 0) continue;
         const nx = Math.min(w - 1, Math.floor(hx * invS));
         const idx1 = row1x + nx;
         const a = da1x[idx1];
@@ -1916,7 +2015,19 @@ function extractComponentLoops(localMask, pw, ph, ox, oy, hiScale, smoothing) {
     const r = y * pw;
     for (let x = 1; x < pw - 1; x++) {
       const i = r + x;
-      if (!localMask[i] || field[i] >= 136) continue;
+      if (!localMask[i]) {
+        // Guard tiny 1-2 hi-px white counters & inter-stroke gaps from closing under Gaussian blur
+        if (field[i] > 114) {
+          const gapH = localMask[i - pw] && localMask[i + pw];
+          const gapV = localMask[i - 1] && localMask[i + 1];
+          const openCore = !localMask[i - pw] && !localMask[i + pw] && !localMask[i - 1] && !localMask[i + 1];
+          if (gapH || gapV || openCore) {
+            field[i] = 112;
+          }
+        }
+        continue;
+      }
+      if (field[i] >= 136) continue;
       const thinH = !localMask[i - pw] && !localMask[i + pw];
       const thinV = !localMask[i - 1] && !localMask[i + 1];
       const allOrtho = localMask[i - pw] && localMask[i + pw] && localMask[i - 1] && localMask[i + 1];
@@ -2391,8 +2502,8 @@ function vectorizeCenterline(layers, width, height, hiW, hiH, hiScale, smoothing
 
 function runFullConversion(rawRgba, rawW, rawH, opts) {
   const qualityMode = opts.qualityMode || "high";
-  const maxDimMap = { high: 2400, pencil: 2200, balanced: 1650 };
-  const targetMaxDim = opts.maxDimension > 0 ? Math.min(2400, opts.maxDimension) : (maxDimMap[qualityMode] || 2400);
+  const maxDimMap = { high: 3000, pencil: 2600, balanced: 1900 };
+  const targetMaxDim = opts.maxDimension > 0 ? Math.min(3200, opts.maxDimension) : (maxDimMap[qualityMode] || 3000);
 
   let rgba = rawRgba;
   let w = rawW;
@@ -2508,10 +2619,11 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
   const sens = clamp(Number(opts.sensitivity ?? 50), 0, 100);
   const adj = clamp(Math.round(opts.thicknessAdjust ?? 0), -3, 3);
   let tSeed = clamp(160 + sens * 0.76 + adj * 8, 125, 228);
-  let tWeak = Math.min(238, tSeed + 22);
-  const solidCoreT = clamp(110 + sens * 0.6 + adj * 7, 80, 175);
-  let deltaStrong = Math.max(4.5, 17.0 - sens * 0.12 - adj * 1.5);
-  let deltaWeak = Math.max(2.5, deltaStrong * 0.58);
+  let tWeak = Math.min(236, tSeed + 19);
+  const solidCoreT = clamp(92 + sens * 0.46 + adj * 8, 65, 150);
+  const outerHaloFloor = -2.2 - adj * 0.6;
+  let deltaStrong = Math.max(4.5, 16.5 - sens * 0.12 - adj * 1.5);
+  let deltaWeak = Math.max(2.4, deltaStrong * 0.56);
   if (qualityMode === "pencil") {
     tSeed = Math.min(232, tSeed + 14);
     tWeak = Math.min(242, tSeed + 18);
@@ -2521,28 +2633,25 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
 
   const isDarkPenLined = hasRuledLines && darkCoreFrac >= 0.2 && qualityMode !== "pencil";
   const useColor = (opts.colorMode || "color") === "color";
-  const lowResBoost = clamp((1250 - Math.min(w, h)) / 450, 0, 1);
+  const lowResBoost = clamp((1550 - Math.min(w, h)) / 550, 0, 1);
 
   // Smooth low-frequency 1x reference fields (saves ~600MB RAM & 5x CPU vs full 3x blurs!)
   const bMed1x = gaussianBlurFloat(gfWork, w, h, 1.5);
   const bWide1x = gaussianBlurFloat(gfWork, w, h, 3.1);
   const chMean1x = useColor ? gaussianBlurFloat(chroma1x, w, h, 1.5) : null;
-  let nearDarkHalo1x = null;
-  if (!isDarkPenLined) {
-    const darkPrint1x = new Uint8Array(n);
-    for (let i = 0; i < n; i++) darkPrint1x[i] = gf[i] < 182 ? 255 : 0;
-    nearDarkHalo1x = morphRectU8(darkPrint1x, w, h, 4, 4, true);
-  }
+  const darkPrint1x = new Uint8Array(n);
+  for (let i = 0; i < n; i++) darkPrint1x[i] = gf[i] < 176 ? 255 : 0;
+  const nearDarkHalo1x = morphRectU8(darkPrint1x, w, h, isDarkPenLined ? 3 : 4, isDarkPenLined ? 3 : 4, true);
 
-  const rawFaintCeil = Math.min(229, paperMed - Math.max(15.5, 5.4 * paperStd));
+  const rawFaintCeil = Math.min(229, paperMed - Math.max(14.5, 5.0 * paperStd));
   const rawFaintWeakCeil = Math.min(236, rawFaintCeil + 6.0);
   const effStd = paperStd * (1 + 0.45 * (contrastGain - 1));
   const sensScale = clamp(1.18 - (sens / 100) * 0.36, 0.78, 1.25);
-  const fFineMin = Math.max(5.2, 2.15 * effStd) * sensScale;
-  const fMedMin = Math.max(8.8, 3.1 * effStd) * sensScale;
+  const fFineMin = Math.max(4.8, 2.05 * effStd) * sensScale;
+  const fMedMin = Math.max(8.0, 2.9 * effStd) * sensScale;
   const chSeedMin = Math.max(8.5, 14.8 - sens * 0.08);
   const chWeakMin = Math.max(6.2, chSeedMin * 0.68);
-  const strokeCeil = paperMed - Math.max(15, 5.2 * paperStd);
+  const strokeCeil = paperMed - Math.max(12, 4.4 * paperStd);
 
   // Precompute 1D horizontal linear interpolation indices/weights for 1x reference sampling
   const hx0 = new Int32Array(hiW);
@@ -2567,7 +2676,8 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
 
   const hiFlags = new Uint8Array(nHi);
   const STRIP_H = 192;
-  const PAD = 10;
+  const PAD = 12;
+  const stepD = hiScale;
 
   for (let y0 = 0; y0 < h; y0 += STRIP_H) {
     const y1 = Math.min(h, y0 + STRIP_H);
@@ -2583,20 +2693,30 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
         ? (hiScale > 1 ? resizeBicubicFloat(gf.subarray(sy0 * w, sy1 * w), w, sh, hiW, shHi) : gf.subarray(sy0 * w, sy1 * w))
         : upGrayStrip;
 
+    // Universal sub-pixel PSF valley deconvolution separates narrow counters & crisps thin strokes
     let workStrip = upGrayStrip;
-    if (lowResBoost > 0.02) {
-      const psfBlur = gaussianBlurFloat(upGrayStrip, hiW, shHi, 0.72 * hiScale);
+    if (hiScale >= 2) {
+      const psfBlur = gaussianBlurFloat(upGrayStrip, hiW, shHi, 0.62 * hiScale);
+      const valleyGain = 0.72 + 0.35 * lowResBoost;
+      const ridgeGain = 0.38 + 0.30 * lowResBoost;
+      const deadPsf = 1.1 * paperStd;
       workStrip = new Float32Array(hiW * shHi);
       for (let i = 0; i < workStrip.length; i++) {
         const detail = upGrayStrip[i] - psfBlur[i];
-        const posVal = Math.max(0, detail) * (0.95 * lowResBoost);
-        const negVal = upRawStrip[i] < strokeCeil ? Math.min(0, detail) * (0.65 * lowResBoost) : 0;
-        workStrip[i] = clamp(upGrayStrip[i] + posVal + negVal, 0, 255);
+        let boost = 0;
+        if (detail > deadPsf) {
+          boost = (detail - deadPsf) * valleyGain;
+        } else if (detail < -deadPsf && upRawStrip[i] < strokeCeil) {
+          boost = (detail + deadPsf) * ridgeGain;
+        }
+        workStrip[i] = clamp(upGrayStrip[i] + boost, 0, 255);
       }
     }
 
-    const bFineStrip = gaussianBlurFloat(workStrip, hiW, shHi, 0.85 * hiScale);
+    const bUltraRawStrip = gaussianBlurFloat(upRawStrip, hiW, shHi, 0.52 * hiScale);
+    const bFineStrip = gaussianBlurFloat(workStrip, hiW, shHi, 0.88 * hiScale);
     let chromaStrip = null;
+    let chBlurFineStrip = null;
     if (useColor) {
       const daSub = da1x.subarray(sy0 * w, sy1 * w);
       const dbSub = db1x.subarray(sy0 * w, sy1 * w);
@@ -2604,6 +2724,7 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
       const dbS = hiScale > 1 ? resizeLinearFloat(dbSub, w, sh, hiW, shHi) : dbSub;
       chromaStrip = new Float32Array(hiW * shHi);
       for (let i = 0; i < chromaStrip.length; i++) chromaStrip[i] = Math.hypot(daS[i], dbS[i]);
+      chBlurFineStrip = gaussianBlurFloat(chromaStrip, hiW, shHi, 0.95 * hiScale);
     }
 
     const hyStart = y0 * hiScale;
@@ -2611,6 +2732,8 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
     for (let hy = hyStart; hy < hyEnd; hy++) {
       const lhy = hy - sy0 * hiScale;
       const sRow = lhy * hiW;
+      const rowUp = Math.max(0, lhy - stepD) * hiW;
+      const rowDn = Math.min(shHi - 1, lhy + stepD) * hiW;
       const dRow = hy * hiW;
       const syf = Math.min(h - 1, Math.max(0, (hy + 0.5) / hiScale - 0.5));
       const iy0 = Math.floor(syf);
@@ -2641,52 +2764,125 @@ function runFullConversion(rawRgba, rawW, rawH, opts) {
 
         const wg = workStrip[si];
         const ur = upRawStrip[si];
+        const gUltra = bUltraRawStrip[si] - ur;
         const gFine = bFineStrip[si] - wg;
         const gMed = medVal - wg;
         const gWide = widVal - wg;
-        const gDiff = isDarkPenLined ? Math.max(gMed, 1.12 * gFine) : Math.max(gMed, 1.22 * gFine);
+        const gDiff = isDarkPenLined ? Math.max(gMed, 1.15 * gFine) : Math.max(gMed, 1.24 * gFine);
+
+        // 4-axis 1-native-px valley/saddle guard on smooth raw luma keeps counters open with silky outer edges
+        const xm = hx >= stepD ? hx - stepD : 0;
+        const xp = hx + stepD < hiW ? hx + stepD : hiW - 1;
+        const vH = Math.min(ur - upRawStrip[sRow + xm], ur - upRawStrip[sRow + xp]);
+        const vV = Math.min(ur - upRawStrip[rowUp + hx], ur - upRawStrip[rowDn + hx]);
+        const vD1 = Math.min(ur - upRawStrip[rowUp + xm], ur - upRawStrip[rowDn + xp]);
+        const vD2 = Math.min(ur - upRawStrip[rowUp + xp], ur - upRawStrip[rowDn + xm]);
+        const vSaddle = Math.max(vH, vV, vD1, vD2);
+        const isValleyGap =
+          gUltra < 1.0 &&
+          ((vSaddle >= 5.0 && ur > 85) ||
+            (vSaddle >= 2.4 && gUltra < -0.5 && ur > 110));
+        // Trim concave blurry outer halo skirts while keeping smooth stroke bodies completely unbroken
+        const inStrokeEdge =
+          !isValleyGap && (ur < solidCoreT || gUltra >= outerHaloFloor || (vSaddle <= 0 && ur < tSeed - 12));
 
         let f = 0;
-        if (ur <= 172) f |= BIT_CORE_172;
-        if ((gDiff >= deltaStrong && wg < tSeed) || wg < solidCoreT) f |= BIT_STRONG_DARK;
-        if (gDiff >= deltaWeak && wg < tWeak) f |= BIT_WEAK_DARK;
+        if (ur <= 172 && !isValleyGap) f |= BIT_CORE_172;
+        if (inStrokeEdge && ((gDiff >= deltaStrong && wg < tSeed) || wg < solidCoreT)) {
+          f |= BIT_STRONG_DARK;
+        }
+        if (inStrokeEdge && gDiff >= deltaWeak && wg < tWeak) {
+          f |= BIT_WEAK_DARK;
+        }
 
-        if (isDarkPenLined) {
-          if (
-            bgVal >= 95 &&
-            gFine >= deltaWeak * 1.05 &&
-            gFine >= 0.44 * Math.max(gWide, 1.0) &&
-            wg < Math.min(232, tWeak + 10)
-          ) {
-            f |= BIT_WEAK_DARK;
-          }
-        } else if (bgVal >= 95) {
+        const inCenterGutter = w > h * 1.05 && hx >= hiW * 0.465 && hx <= hiW * 0.535;
+        if (bgVal >= 95 && !isValleyGap) {
           const widePos = Math.max(gWide, 1.0);
-          if (
-            !nearDarkHalo1x[rNear + hnx[hx]] &&
-            gFine >= fFineMin &&
-            gMed >= fMedMin &&
-            gFine >= 0.4 * widePos &&
-            ur < rawFaintCeil
-          ) {
-            f |= BIT_STRONG_DARK;
-          }
-          if (gFine >= fFineMin * 0.65 && gFine >= 0.35 * widePos && ur < rawFaintWeakCeil) {
-            f |= BIT_WEAK_DARK;
+          if (isDarkPenLined) {
+            // Recover sharp light pen strokes (e.g. light sanzui/kana) while rejecting ruled remnants & gutter dust
+            if (
+              !inCenterGutter &&
+              !nearDarkHalo1x[rNear + hnx[hx]] &&
+              gUltra >= 0.6 &&
+              gFine >= Math.max(5.6, fFineMin * 1.15) &&
+              gMed >= Math.max(8.8, fMedMin * 1.0) &&
+              gFine >= 0.50 * widePos &&
+              ur < Math.min(221, rawFaintCeil)
+            ) {
+              f |= BIT_STRONG_DARK;
+            }
+            if (
+              !inCenterGutter &&
+              gUltra >= outerHaloFloor &&
+              gFine >= deltaWeak * 1.02 &&
+              gFine >= 0.45 * widePos &&
+              wg < Math.min(228, tWeak + 8)
+            ) {
+              f |= BIT_WEAK_DARK;
+            }
+          } else {
+            if (
+              !nearDarkHalo1x[rNear + hnx[hx]] &&
+              gUltra >= 0.1 &&
+              gFine >= fFineMin &&
+              gMed >= fMedMin &&
+              gFine >= 0.4 * widePos &&
+              ur < rawFaintCeil
+            ) {
+              f |= BIT_STRONG_DARK;
+            }
+            if (
+              gUltra >= outerHaloFloor &&
+              gFine >= fFineMin * 0.65 &&
+              gFine >= 0.35 * widePos &&
+              ur < rawFaintWeakCeil
+            ) {
+              f |= BIT_WEAK_DARK;
+            }
           }
         }
 
         if (useColor) {
           const ch = chromaStrip[si];
           const ug = upGrayStrip[si];
-          if (ch >= 15.5 || (ch >= 7.5 && ug > 140)) f |= BIT_IS_CHROMA;
-          if (bgVal >= 95) {
+          if (
+            (ug >= 145 && ch >= 12.5) ||
+            (ug >= 105 && ch >= 18.0) ||
+            ch >= 24.0
+          ) {
+            f |= BIT_IS_CHROMA;
+          }
+          if (bgVal >= 95 && !isValleyGap) {
             const aCh = chMean1x[i00] + (chMean1x[i10] - chMean1x[i00]) * wx;
             const bCh = chMean1x[i01] + (chMean1x[i11] - chMean1x[i01]) * wx;
             const chM = aCh + (bCh - aCh) * wy;
             const chD = ch - chM;
-            if (((chD >= 2.2 && ch >= chSeedMin) || ch >= 38) && ug < 250) f |= BIT_STRONG_COL;
-            if (chD >= 1.1 && ch >= chWeakMin && ug < 251.5) f |= BIT_WEAK_COL;
+            const chFine = ch - chBlurFineStrip[si];
+            if (ug < 239) {
+              // Full-res luma inflection lock stops JPEG 4:2:0 chroma halos from filling small colored kanji holes
+              if (
+                gUltra >= -0.9 - adj * 0.4 &&
+                gFine >= 1.3 &&
+                ((chD >= 1.6 && ch >= chSeedMin) || (ch >= 22.0 && gFine >= 2.3))
+              ) {
+                f |= BIT_STRONG_COL;
+              }
+              if (
+                gUltra >= -1.4 - adj * 0.4 &&
+                gFine >= 0.45 &&
+                ((chD >= 0.8 && ch >= chWeakMin) || (ch >= 16.0 && gFine >= 0.9))
+              ) {
+                f |= BIT_WEAK_COL;
+              }
+            } else if (ug < 251.5) {
+              // Ultra-high-luminance pastel/yellow ink fallback using local fine chroma ridge
+              if (chFine >= 2.4 && chD >= 2.4 && ch >= Math.max(14.0, chSeedMin)) {
+                f |= BIT_STRONG_COL;
+              }
+              if (chFine >= 1.2 && chD >= 1.2 && ch >= Math.max(10.5, chWeakMin)) {
+                f |= BIT_WEAK_COL;
+              }
+            }
           }
         }
         hiFlags[dRow + hx] = f;

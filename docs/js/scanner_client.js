@@ -14,7 +14,7 @@ function rgbaBufferToDataUrl(buffer, width, height) {
   return canvas.toDataURL("image/png");
 }
 
-async function decodeFileToRgba(file, maxDimension = 2400) {
+async function decodeFileToRgba(file, maxDimension = 3000) {
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   try {
     let w = bitmap.width;
@@ -25,11 +25,33 @@ async function decodeFileToRgba(file, maxDimension = 2400) {
       w = Math.max(1, Math.round(w * s));
       h = Math.max(1, Math.round(h * s));
     }
+
+    // Progressive 2x halving prevents single-step bilinear aliasing on 12MP-24MP smartphone photos
+    let curSource = bitmap;
+    let curW = bitmap.width;
+    let curH = bitmap.height;
+    while (curW > w * 2.05 && curH > h * 2.05) {
+      const halfW = Math.max(w, Math.round(curW * 0.5));
+      const halfH = Math.max(h, Math.round(curH * 0.5));
+      const stepCanvas = document.createElement("canvas");
+      stepCanvas.width = halfW;
+      stepCanvas.height = halfH;
+      const stepCtx = stepCanvas.getContext("2d");
+      stepCtx.imageSmoothingEnabled = true;
+      stepCtx.imageSmoothingQuality = "high";
+      stepCtx.drawImage(curSource, 0, 0, halfW, halfH);
+      curSource = stepCanvas;
+      curW = halfW;
+      curH = halfH;
+    }
+
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(bitmap, 0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(curSource, 0, 0, w, h);
     const imgData = ctx.getImageData(0, 0, w, h);
     return {
       width: w,
@@ -144,7 +166,8 @@ export class ScannerClient {
       return await res.json();
     }
 
-    const decoded = await decodeFileToRgba(file, 2400);
+    const targetDecodeMax = options.qualityMode === "balanced" ? 1900 : options.qualityMode === "pencil" ? 2600 : 3000;
+    const decoded = await decodeFileToRgba(file, targetDecodeMax);
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
