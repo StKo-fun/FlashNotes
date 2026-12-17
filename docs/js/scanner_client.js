@@ -14,7 +14,7 @@ function rgbaBufferToDataUrl(buffer, width, height) {
   return canvas.toDataURL("image/png");
 }
 
-async function decodeFileToRgba(file, maxDimension = 2200) {
+async function decodeFileToRgba(file, maxDimension = 2400) {
   const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
   try {
     let w = bitmap.width;
@@ -144,7 +144,7 @@ export class ScannerClient {
       return await res.json();
     }
 
-    const decoded = await decodeFileToRgba(file, 2200);
+    const decoded = await decodeFileToRgba(file, 2400);
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }

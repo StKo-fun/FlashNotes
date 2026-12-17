@@ -407,3 +407,55 @@ def test_unlined_exam_preserves_answer_underlines_and_box_borders() -> None:
     assert np.sum(res.ink_mask[476:484, 120:280] > 0) >= 120
     assert np.sum(res.ink_mask[476:484, 360:520] > 0) >= 120
     assert np.sum(res.ink_mask[48:53, 50:320] > 0) >= 150
+
+
+def test_open_notebook_on_light_gray_desk_skips_false_half_crop() -> None:
+    """Open two-page spreads over a light-gray desk must keep the entire spread uncropped."""
+    w, h = 1000, 750
+    img = np.full((h, w, 3), 185, dtype=np.uint8)
+    # Brighter right page, slightly shaded left page (no dark desk borders!)
+    cv2.rectangle(img, (25, 25), (495, 725), (170, 172, 175), -1)
+    cv2.rectangle(img, (502, 25), (975, 725), (218, 220, 222), -1)
+    cv2.putText(img, "Left Page Note", (80, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (22, 22, 26), 3)
+    cv2.putText(img, "Right Page Note", (550, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (22, 22, 26), 3)
+
+    _, detected = detect_page_corners(img)
+    assert detected is False
+
+
+def test_angled_spine_segmented_arch_and_1px_circuit_wires() -> None:
+    """Angled/partial spine and segmented bottom book arches vanish while 1px circuit wires stay intact."""
+    w, h = 1000, 750
+    img = np.full((h, w, 3), 248, dtype=np.uint8)
+    for y in range(80, 660, 48):
+        cv2.line(img, (35, y), (965, y), (222, 224, 228), 1)
+    # Angled partial center gutter crease (does not touch top 20% margin!)
+    cv2.line(img, (496, 210), (508, 690), (145, 148, 152), 2)
+    # Segmented bottom book-edge arch blobs in bottom margin
+    cv2.rectangle(img, (180, int(0.955 * h)), (320, int(0.968 * h)), (35, 35, 40), -1)
+    cv2.rectangle(img, (540, int(0.952 * h)), (720, int(0.965 * h)), (35, 35, 40), -1)
+    # Thin 1px dark-gray horizontal circuit wire & resistor box
+    cv2.line(img, (620, 230), (760, 230), (115, 118, 122), 1)
+    cv2.rectangle(img, (660, 215), (720, 245), (35, 35, 40), 2)
+    # Washed-out pale orange pen annotation
+    cv2.putText(img, "F(s)", (160, 320), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (125, 208, 245), 3, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", remove_lines=True, auto_crop=True, auto_deskew=False, clean_margins=True),
+    )
+    # Spine crease removed, segmented bottom edge arches removed, thin wire intact, vivid orange hex
+    assert np.sum(res.ink_mask[220:670, 492:512] > 0) == 0
+    assert np.sum(res.ink_mask[int(0.945 * h) :, :] > 0) == 0
+    assert np.sum(res.ink_mask[228:233, 622:658] > 0) >= 28
+    orange_hexes = [c for c in res.hi_palette if c != "#111827"]
+    assert len(orange_hexes) == 1
+    r_val = int(orange_hexes[0][1:3], 16)
+    g_val = int(orange_hexes[0][3:5], 16)
+    b_val = int(orange_hexes[0][5:7], 16)
+    # Must be vivid & darker/legible on white (not pale cream with b_val > 140)
+    assert r_val > g_val > b_val
+    assert b_val < 110

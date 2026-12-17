@@ -264,6 +264,8 @@ export function printMultiPageNotebook(title, pages, { includePaper = true } = {
   if (!win) {
     throw new Error("ポップアップがブロックされました。ブラウザ設定で許可してください。");
   }
+  const landscapeVotes = (pages || []).filter((p) => (p?.width || 1200) > (p?.height || 900)).length;
+  const isMajorityLandscape = landscapeVotes >= (pages?.length || 1) / 2;
   const pageBlocks = pages
     .map((p, idx) => {
       const svg = serializePageToSvg(p, {
@@ -281,21 +283,37 @@ export function printMultiPageNotebook(title, pages, { includePaper = true } = {
 <meta charset="UTF-8" />
 <title>${safeTitle}</title>
 <style>
-  @page { margin: 8mm; }
+  @page { size: A4 ${isMajorityLandscape ? "landscape" : "portrait"}; margin: 0; }
+  * { box-sizing: border-box; }
   body { margin: 0; background: #e2e8f0; font-family: sans-serif; }
   .print-page {
     background: #fff;
     margin: 12px auto;
-    max-width: 960px;
+    width: 100%;
+    max-width: ${isMajorityLandscape ? "297mm" : "210mm"};
+    aspect-ratio: ${isMajorityLandscape ? "297 / 210" : "210 / 297"};
+    padding: 3mm;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     box-shadow: 0 6px 24px rgba(0,0,0,.15);
     page-break-after: always;
     break-after: page;
   }
   .print-page:last-child { page-break-after: auto; break-after: auto; }
-  .print-page svg { display: block; width: 100%; height: auto; }
+  .print-page svg { display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
   @media print {
-    body { background: #fff; }
-    .print-page { margin: 0; box-shadow: none; max-width: none; }
+    html, body { margin: 0; padding: 0; background: #fff; }
+    .print-page {
+      margin: 0;
+      padding: 2.5mm;
+      box-shadow: none;
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      aspect-ratio: auto;
+      overflow: hidden;
+    }
   }
 </style>
 </head>

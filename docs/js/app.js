@@ -5,6 +5,7 @@ import {
   saveActiveDraftBuffer,
 } from "./drive_store.js";
 import { VectorEditor } from "./editor.js";
+import { exportMultiPageA4Pdf } from "./pdf_export.js";
 import { ScannerClient } from "./scanner_client.js";
 import {
   downloadSvg,
@@ -1451,6 +1452,27 @@ async function initApp() {
     $("export-menu").classList.add("hidden");
     $("btn-export-menu").setAttribute("aria-expanded", "false");
   };
+  $("btn-download-pdf").addEventListener("click", async () => {
+    closeExportMenu();
+    syncCurrentPageFromEditor();
+    const title = $("note-title-input").value.trim() || "FlashNotes";
+    $("loading-overlay").classList.remove("hidden");
+    $("loading-text").textContent = "A4ぴったりPDFを作成中...";
+    try {
+      const res = await exportMultiPageA4Pdf(title, state.pages, {
+        includePaper: true,
+        onProgress: (cur, tot) => {
+          $("loading-text").textContent = `A4ぴったりPDFを作成中 (${cur} / ${tot} ページ)...`;
+        },
+      });
+      showToast(`全${res.pageCount}ページを1枚=A4 1ページでPDF保存しました`);
+    } catch (err) {
+      showToast(err?.message || "PDF書き出しエラー", 3500);
+    } finally {
+      $("loading-overlay").classList.add("hidden");
+      $("loading-text").textContent = "影・罫線を除去して高精度ベクトル変換中...";
+    }
+  });
   $("btn-download-svg").addEventListener("click", () => {
     closeExportMenu();
     syncCurrentPageFromEditor();

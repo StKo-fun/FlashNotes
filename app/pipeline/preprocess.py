@@ -140,6 +140,18 @@ def detect_page_corners(bgr: np.ndarray) -> tuple[list[list[float]], bool]:
     if dark_ratio < 0.04:
         return full_corners, False
 
+    # Outer perimeter guard: full-frame open notebooks on light gray desks have bright/gray outer
+    # margins rather than dark desk/letterbox borders, so skip cropping to preserve the full spread.
+    bw_m = max(4, int(min(h, w) * 0.025))
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:bw_m, :] = True
+    border_mask[-bw_m:, :] = True
+    border_mask[:, :bw_m] = True
+    border_mask[:, -bw_m:] = True
+    border_dark115 = float(np.mean(gray[border_mask] < min(115.0, float(t_otsu))))
+    if border_dark115 < 0.30:
+        return full_corners, False
+
     closed = cv2.morphologyEx(
         mask,
         cv2.MORPH_CLOSE,
@@ -174,6 +186,19 @@ def detect_page_corners(bgr: np.ndarray) -> tuple[list[list[float]], bool]:
         quad = cv2.boxPoints(rect).astype(np.float32)
 
     ordered = _order_quad_points(quad)
+
+    # Interior vs exterior contrast guard so shaded half-pages are never misread as quad borders
+    quad_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(quad_mask, np.round(ordered).astype(np.int32), 255)
+    out_pixels = blur[quad_mask == 0]
+    in_pixels = blur[quad_mask > 0]
+    if out_pixels.size < 20 or in_pixels.size < 20:
+        return full_corners, False
+    outside_med = float(np.median(out_pixels))
+    inside_med = float(np.median(in_pixels))
+    if outside_med >= 135.0 or (inside_med - outside_med) < 40.0:
+        return full_corners, False
+
     center = np.mean(ordered, axis=0, keepdims=True)
     inset = ordered + (center - ordered) * 0.018
 
@@ -360,52 +385,115 @@ def _remove_center_binding_spine(
     gray: np.ndarray,
     chroma: np.ndarray,
 ) -> None:
-    """Detect and erase the vertical binding stitch/crease on open two-page notebook spreads."""
+    """Detect and erase the vertical binding stitch/crease (including angled/partial creases) on open spreads."""
     h, w = gray.shape
     if w <= h * 1.05 or w < 300:
         return
 
-    x_start = int(w * 0.45)
-    x_end = int(w * 0.55)
-    gutter_mask = (gray[:, x_start:x_end] < 234) & (chroma[:, x_start:x_end] < 20.0)
-    counts = np.sum(gutter_mask, axis=0)
-    if counts.size == 0:
+    x_start = int(w * 0.445)
+    x_end = int(w * 0.555)
+    gw = x_end - x_start
+    if gw < 10:
         return
 
-    best_dx = int(np.argmax(counts))
-    peak = int(counts[best_dx])
-    med = float(np.median(counts))
-    if peak < max(int(0.14 * h), int(med * 2.5)) or med >= 0.16 * h:
-        return
-
-    c_l = max(0, best_dx - 2)
-    c_r = min(gutter_mask.shape[1], best_dx + 3)
-    has_top = int(np.sum(gutter_mask[: int(h * 0.20), c_l:c_r])) >= 6
-    has_bot = int(np.sum(gutter_mask[int(h * 0.80) :, c_l:c_r])) >= 6
-    if not (has_top and has_bot):
-        return
-
-    sx = x_start + best_dx
-    x0 = max(0, sx - 7)
-    x1 = min(w, sx + 8)
+    gutter_mask = (gray[:, x_start:x_end] < 236) & (chroma[:, x_start:x_end] < 20.0)
 
     cross_ink = ((gray <= 155) | (chroma >= 20.0)).astype(np.uint8) * 255
-    horiz_cross = cv2.morphologyEx(cross_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 1)))
-    horiz_cross = cv2.dilate(horiz_cross, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
+    horiz_cross = cv2.morphologyEx(
+        cross_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 1))
+    )
+    horiz_cross = cv2.dilate(
+        horiz_cross, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1
+    )
 
-    erase_band = (chroma[:, x0:x1] < 20.0) & (horiz_cross[:, x0:x1] == 0)
-    out_bgr[:, x0:x1][erase_band] = (255, 255, 255)
+    n_slices = 8
+    slice_edges = np.linspace(0, h, n_slices + 1, dtype=int)
+    active_slices: list[tuple[int, int, int, int]] = []
+    slice_peaks: list[tuple[int, int]] = []
+
+    for s in range(n_slices):
+        y0, y1 = int(slice_edges[s]), int(slice_edges[s + 1])
+        sh = max(1, y1 - y0)
+        counts = np.sum(gutter_mask[y0:y1, :], axis=0)
+        best_dx = int(np.argmax(counts))
+        peak = int(counts[best_dx])
+        med = float(np.median(counts))
+        slice_peaks.append((best_dx, peak))
+        if peak >= max(int(0.20 * sh), int(med * 2.5)) and med < 0.18 * sh:
+            active_slices.append((s, y0, y1, best_dx))
+
+    # Global fallback check if spine spans uniformly across slices
+    if len(active_slices) < 2:
+        counts_all = np.sum(gutter_mask, axis=0)
+        best_dx = int(np.argmax(counts_all))
+        peak = int(counts_all[best_dx])
+        med = float(np.median(counts_all))
+        if peak < max(int(0.14 * h), int(med * 2.5)) or med >= 0.16 * h:
+            return
+        c_l = max(0, best_dx - 2)
+        c_r = min(gw, best_dx + 3)
+        has_top = int(np.sum(gutter_mask[: int(h * 0.20), c_l:c_r])) >= 6
+        has_bot = int(np.sum(gutter_mask[int(h * 0.80) :, c_l:c_r])) >= 6
+        if not (has_top and has_bot):
+            return
+        sx = x_start + best_dx
+        x0 = max(0, sx - 10)
+        x1 = min(w, sx + 11)
+        erase_band = (chroma[:, x0:x1] < 20.0) & (horiz_cross[:, x0:x1] == 0)
+        out_bgr[:, x0:x1][erase_band] = (255, 255, 255)
+        return
+
+    # Support angled creases (up to ~3 deg post-deskew) via linear trend across detected slices
+    s_arr = np.array([s for s, _, _, _ in active_slices], dtype=np.float64)
+    dx_arr = np.array([d for _, _, _, d in active_slices], dtype=np.float64)
+    tol = max(24, int(0.025 * w))
+    if len(active_slices) >= 3:
+        med_dx = float(np.median(dx_arr))
+        inliers = np.abs(dx_arr - med_dx) <= tol
+        if int(np.sum(inliers)) >= 2:
+            slope, intercept = np.polyfit(s_arr[inliers], dx_arr[inliers], 1)
+        else:
+            slope, intercept = 0.0, med_dx
+    else:
+        if abs(dx_arr[1] - dx_arr[0]) > tol:
+            return
+        slope = (dx_arr[1] - dx_arr[0]) / max(1.0, (s_arr[1] - s_arr[0]))
+        intercept = dx_arr[0] - slope * s_arr[0]
+
+    for s in range(n_slices):
+        y0, y1 = int(slice_edges[s]), int(slice_edges[s + 1])
+        pred_dx = slope * s + intercept
+        cand_dx, cand_peak = slice_peaks[s]
+        sh = max(1, y1 - y0)
+        if abs(cand_dx - pred_dx) > 14 or cand_peak < max(4, int(0.10 * sh)):
+            continue
+        local_dx = cand_dx
+        sx = int(np.clip(x_start + local_dx, 0, w - 1))
+        x0 = max(0, sx - 6)
+        x1 = min(w, sx + 7)
+        # Only erase crease pixels (avoid touching solid black pen letters sitting close to gutter)
+        is_top_book_notch = (s == 0)
+        lum_floor = 60.0 if is_top_book_notch else 125.0
+        erase_band = (
+            (gray[y0:y1, x0:x1] >= lum_floor)
+            & (chroma[y0:y1, x0:x1] < 18.0)
+            & (horiz_cross[y0:y1, x0:x1] == 0)
+        )
+        out_bgr[y0:y1, x0:x1][erase_band] = (255, 255, 255)
 
 
 def _suppress_ruled_lines_with_meta(normalized_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
-    """Remove faint low-chroma notebook ruled/grid lines & center spine while keeping faint pencil & underlines."""
+    """Remove faint low-chroma notebook ruled/grid lines & center spine while keeping faint pencil, underlines & thin wires."""
     h, w = normalized_bgr.shape[:2]
     gray = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2GRAY)
     gf = gray.astype(np.float32)
     lab = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-    dark_ink = ((gf <= 187.0) | (chroma >= 14.0)).astype(np.uint8) * 255
+    r15_prot = cv2.GaussianBlur(gf, (0, 0), 1.5) - gf
+    dark_ink = (
+        (gf <= 196.0) | ((gf <= 220.0) & (r15_prot >= 7.0)) | (chroma >= 12.0)
+    ).astype(np.uint8) * 255
     prot_dark = cv2.dilate(dark_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
 
     # Stage 1: Curved-safe 1D matched filter to detect true notebook ruled/grid lines
@@ -471,16 +559,15 @@ def _suppress_ruled_lines_with_meta(normalized_bgr: np.ndarray) -> tuple[np.ndar
     out = normalized_bgr.copy()
 
     if has_ruled_lines:
-        r15 = cv2.GaussianBlur(gf, (0, 0), 1.5) - gf
-        non_ruled_cores = (r15 >= 6.0) & (hl_band == 0) & (vl_band == 0)
+        non_ruled_cores = (r15_prot >= 6.0) & (hl_band == 0) & (vl_band == 0)
         has_dark_pen = bool(
             int(np.sum(non_ruled_cores)) >= 40
             and float(np.mean((gf[non_ruled_cores] < 160.0) | (chroma[non_ruled_cores] >= 16.0))) >= 0.18
         )
 
         if has_dark_pen:
-            # Proven spotless curved-safe cleaner for dark/color pen lined notebooks
-            faint = ((gray > 189) & (gray < 252) & (chroma < 16.0)).astype(np.uint8) * 255
+            # Proven spotless curved-safe cleaner for dark/color pen lined notebooks while sparing 1px circuit wires
+            faint = ((gray > 200) & (gray < 252) & (chroma < 15.0) & (prot_dark == 0)).astype(np.uint8) * 255
             bh_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
             th_full = cv2.dilate(bh_full, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
             hl = cv2.morphologyEx(
@@ -637,7 +724,7 @@ def _smooth_hi_contours_preserve_dots(mask: np.ndarray, hi_scale: int) -> np.nda
 
 
 def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray:
-    """Discard outer-edge desk slabs, book-edge arches, and edge-clipped stray slivers."""
+    """Discard outer-edge desk slabs, segmented book-edge arches, gutter spine lines, and edge-clipped stray slivers."""
     h, w = mask.shape
     if not np.any(mask):
         return mask
@@ -649,6 +736,7 @@ def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray
     out = mask.copy()
     margin = 3 * hi_scale
     clip_margin = 2 * hi_scale
+    is_landscape = w > int(h * 1.05)
 
     for cid in range(1, num_labels):
         area = int(stats[cid, cv2.CC_STAT_AREA])
@@ -658,19 +746,49 @@ def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray
         bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
         x1 = x0 + bw
         y1 = y0 + bh
+        cx, cy = float(centroids[cid][0]), float(centroids[cid][1])
 
-        # Open-book curved outer page-edge arches inside outer margins
+        # Open-book curved outer page-edge arches & segmented bottom shadows inside outer margins
         if y0 >= int(0.905 * h) and bw >= int(0.35 * w) and bh <= int(0.095 * h):
             out[labels == cid] = 0
             if bw >= int(0.50 * w):
                 out[y1:, x0:x1] = 0
+            continue
+        if y0 >= int(0.922 * h) and (
+            (bw >= int(0.11 * w) and bh <= int(0.08 * h))
+            or (bw >= int(0.035 * w) and bw >= 2.2 * bh and bh <= int(0.055 * h))
+            or (y0 >= int(0.938 * h) and bh <= int(0.035 * h) and area < 600 * hi_scale * hi_scale)
+            or (y0 >= int(0.945 * h) and bw >= 1.4 * bh and (bw >= int(0.025 * w) or area >= 140 * hi_scale * hi_scale))
+        ):
+            out[labels == cid] = 0
+            if bw >= int(0.18 * w):
+                out[y1:, x0:x1] = 0
+            continue
+        # Curved outer-bottom printed ruled line arch (wide, thin horizontal strand)
+        if y0 >= int(0.885 * h) and bw >= int(0.10 * w) and bh <= int(0.032 * h) and (area / max(1, bw)) <= 4.0 * hi_scale:
+            out[labels == cid] = 0
             continue
         if y1 <= int(0.08 * h) and bw >= int(0.35 * w) and bh <= int(0.085 * h):
             out[labels == cid] = 0
             if bw >= int(0.50 * w):
                 out[:y0, x0:x1] = 0
             continue
+        if y1 <= int(0.068 * h) and (
+            (bw >= int(0.11 * w) and bh <= int(0.068 * h))
+            or (bw >= int(0.04 * w) and bw >= 2.5 * bh)
+        ):
+            out[labels == cid] = 0
+            continue
         if (x1 <= int(0.06 * w) or x0 >= int(0.94 * w)) and bh >= int(0.35 * h) and bw <= int(0.07 * w):
+            out[labels == cid] = 0
+            continue
+
+        # Tall vertical center-binding crease / top spine shadow inside open two-page spread gutter
+        # Never touch compact short character glyphs (height < 0.12*h) adjacent to the gutter!
+        if is_landscape and (
+            (0.465 * w <= cx <= 0.535 * w and bh >= int(0.11 * h) and bw <= int(0.022 * w) and bh >= 6.5 * bw)
+            or (x0 >= int(0.435 * w) and x1 <= int(0.545 * w) and bh >= int(0.12 * h) and bw <= int(0.06 * w) and (area / max(1, bh)) <= 20.0 * hi_scale)
+        ):
             out[labels == cid] = 0
             continue
 
@@ -688,7 +806,6 @@ def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray
             out[labels == cid] = 0
             continue
 
-        cx, cy = float(centroids[cid][0]), float(centroids[cid][1])
         clipped = x0 <= clip_margin or y0 <= clip_margin or x1 >= (w - clip_margin) or y1 >= (h - clip_margin)
         in_outer_band = cx < 0.035 * w or cx > 0.965 * w or cy < 0.035 * h or cy > 0.965 * h
         if clipped and in_outer_band and area < total_area * 0.04:
@@ -702,6 +819,58 @@ def _remove_border_desk_artifacts(mask: np.ndarray, hi_scale: int) -> np.ndarray
                 out[labels == cid] = 0
 
     return out
+
+
+def _enhance_chromatic_bgr(bgr_color: np.ndarray | tuple[int, int, int]) -> tuple[int, int, int]:
+    """Boost washed-out paper-diluted chromatic pen hues (e.g. pale orange #f7d18f) to vivid legible ink."""
+    b, g, r = int(bgr_color[0]), int(bgr_color[1]), int(bgr_color[2])
+    rf, gf_c, bf = r / 255.0, g / 255.0, b / 255.0
+    mx = max(rf, gf_c, bf)
+    mn = min(rf, gf_c, bf)
+    df = mx - mn
+    if df < 1e-5 or mx < 1e-5:
+        return (b, g, r)
+
+    s = df / mx
+    v = mx
+    if s < 0.14:
+        return (b, g, r)
+
+    if mx == rf:
+        h_deg = (60.0 * ((gf_c - bf) / df)) % 360.0
+    elif mx == gf_c:
+        h_deg = 60.0 * ((bf - rf) / df + 2.0)
+    else:
+        h_deg = 60.0 * ((rf - gf_c) / df + 4.0)
+
+    s_new = max(s, min(0.88, 0.50 + s * 0.62))
+    v_new = min(v, 0.85)
+    # Shift paper-washed warm pale orange/cream slightly deeper amber-orange for legibility on white paper
+    if 24.0 <= h_deg <= 66.0 and v > 0.82:
+        h_deg = float(np.clip(h_deg - 7.0, 24.0, 46.0))
+        v_new = min(v_new, 0.84)
+
+    c_val = v_new * s_new
+    x_val = c_val * (1.0 - abs(((h_deg / 60.0) % 2.0) - 1.0))
+    m_val = v_new - c_val
+    if h_deg < 60.0:
+        rp, gp, bp = c_val, x_val, 0.0
+    elif h_deg < 120.0:
+        rp, gp, bp = x_val, c_val, 0.0
+    elif h_deg < 180.0:
+        rp, gp, bp = 0.0, c_val, x_val
+    elif h_deg < 240.0:
+        rp, gp, bp = 0.0, x_val, c_val
+    elif h_deg < 300.0:
+        rp, gp, bp = x_val, 0.0, c_val
+    else:
+        rp, gp, bp = c_val, 0.0, x_val
+
+    return (
+        int(np.clip(round((bp + m_val) * 255.0), 0, 255)),
+        int(np.clip(round((gp + m_val) * 255.0), 0, 255)),
+        int(np.clip(round((rp + m_val) * 255.0), 0, 255)),
+    )
 
 
 def _cluster_hue_and_build_hi_layers(
@@ -861,6 +1030,7 @@ def _cluster_hue_and_build_hi_layers(
             rep_bgr = np.clip(
                 np.median(core_bgr if len(core_bgr) > 0 else cluster_bgr, axis=0), 0, 255
             ).astype(np.uint8)
+            rep_bgr = _enhance_chromatic_bgr(rep_bgr)
             surviving_units.append(centers[cid].astype(np.float32))
             surviving_hex.append(_bgr_to_hex(rep_bgr))
 
@@ -880,7 +1050,7 @@ def _cluster_hue_and_build_hi_layers(
     enhanced = np.full_like(normalized_bgr, 255)
 
     hi_active = hi_mask > 0
-    is_chroma_hi = (chroma_hi >= 18.0) | ((chroma_hi >= 9.0) & (up_gray > 145.0))
+    is_chroma_hi = (chroma_hi >= 15.5) | ((chroma_hi >= 7.5) & (up_gray > 140.0))
 
     if has_neutral:
         neut_hi_raw = np.where(hi_active & (~is_chroma_hi), np.uint8(255), np.uint8(0))
@@ -1037,10 +1207,19 @@ def extract_supersampled_ink(
     g_wide = cv2.GaussianBlur(work_gray, (0, 0), 3.10 * hi_scale) - work_gray
 
     is_dark_pen_lined = has_ruled_lines and (dark_core_frac >= 0.20) and (options.quality_mode != "pencil")
-    g_diff = g_med if is_dark_pen_lined else np.maximum(g_med, 1.22 * g_fine)
+    g_diff = np.maximum(g_med, 1.12 * g_fine) if is_dark_pen_lined else np.maximum(g_med, 1.22 * g_fine)
 
     strong_dark = ((g_diff >= delta_strong) & (work_gray < t_seed)) | (work_gray < solid_core_t)
     weak_dark = (g_diff >= delta_weak) & (work_gray < t_weak)
+
+    if is_dark_pen_lined:
+        sharp_wire_weak = (
+            (g_fine >= delta_weak * 1.05)
+            & (g_fine >= 0.44 * np.maximum(g_wide, 1.0))
+            & (work_gray < min(232.0, t_weak + 10.0))
+            & valid_bg_hi
+        )
+        weak_dark = weak_dark | sharp_wire_weak
 
     if not is_dark_pen_lined:
         hk = 7 * hi_scale + 1
@@ -1115,13 +1294,15 @@ def extract_supersampled_ink(
     if options.color_mode == "color":
         ch_mean = cv2.GaussianBlur(chroma_hi, (0, 0), 1.5 * hi_scale)
         ch_diff = chroma_hi - ch_mean
-        ch_seed_min = max(9.5, 16.5 - sens * 0.08)
-        ch_weak_min = max(7.5, ch_seed_min * 0.72)
+        ch_seed_min = max(8.5, 14.8 - sens * 0.08)
+        ch_weak_min = max(6.2, ch_seed_min * 0.68)
 
-        strong_col = (((ch_diff >= 2.8) & (chroma_hi >= ch_seed_min)) | (chroma_hi >= 44.0)) & (
-            up_gray < 249.0
+        strong_col = (
+            (((ch_diff >= 2.2) & (chroma_hi >= ch_seed_min)) | (chroma_hi >= 38.0))
+            & (up_gray < 250.0)
+            & valid_bg_hi
         )
-        weak_col = ((ch_diff >= 1.5) & (chroma_hi >= ch_weak_min)) & (up_gray < 251.0)
+        weak_col = ((ch_diff >= 1.1) & (chroma_hi >= ch_weak_min)) & (up_gray < 251.5) & valid_bg_hi
         col_mask_hi = _hysteresis_reconstruct(strong_col, weak_col)
         hi_mask = cv2.bitwise_or(hi_mask, col_mask_hi)
 
