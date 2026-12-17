@@ -253,6 +253,8 @@ async function runConversion() {
   formData.append("shadow_strength", $("opt-shadow").value);
   formData.append("remove_lines", String($("opt-remove-lines").checked));
   formData.append("auto_crop", String($("opt-auto-crop").checked));
+  formData.append("auto_deskew", String($("opt-auto-deskew").checked));
+  formData.append("clean_margins", String($("opt-clean-margins").checked));
   if (state.customCorners && state.customCorners.length === 4) {
     formData.append("corners", JSON.stringify(state.customCorners));
   }
@@ -703,6 +705,8 @@ function bindUI() {
   $("opt-mono-color").addEventListener("change", scheduleAutoReconvert);
   $("opt-remove-lines").addEventListener("change", scheduleAutoReconvert);
   $("opt-auto-crop").addEventListener("change", scheduleAutoReconvert);
+  $("opt-auto-deskew").addEventListener("change", scheduleAutoReconvert);
+  $("opt-clean-margins").addEventListener("change", scheduleAutoReconvert);
   $("btn-reconvert").addEventListener("click", runConversion);
 
   // View tabs, Paper style, Zoom

@@ -53,10 +53,10 @@ def vectorize_vtracer(
     if color_mode == "monochrome" and palette:
         palette = [palette[0]]
 
-    # Tune curve fitting for crisp text corners & smooth curves
-    length_threshold = max(3.5, min(9.0, 2.2 + float(smoothing) * 0.9))
-    corner_threshold = int(round(max(32.0, min(85.0, 36.0 + float(smoothing) * 8.0))))
-    speckle_hi = max(1, int(round(filter_speckle)))
+    # Tune curve fitting for crisp text corners & smooth 4x splines without dropping punctuation
+    length_threshold = max(3.5, min(8.5, 2.2 + float(smoothing) * 0.9))
+    corner_threshold = int(round(max(32.0, min(82.0, 33.0 + float(smoothing) * 8.0))))
+    speckle_hi = max(1, min(6, int(round(filter_speckle)))) if hi_scale >= 3 else max(1, int(round(filter_speckle)))
 
     is_mono = len(palette) <= 1
     if is_mono:

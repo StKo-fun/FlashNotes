@@ -126,6 +126,7 @@ export class VectorEditor {
 
   _bindEvents() {
     this.stageEl.addEventListener("pointerdown", (e) => this._onPointerDown(e));
+    this.stageEl.addEventListener("dblclick", (e) => this._onDoubleClick(e));
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
     window.addEventListener("pointercancel", (e) => this._onPointerUp(e));
@@ -483,6 +484,25 @@ export class VectorEditor {
   }
 
   /* ---------------- Pointer & Gesture Handling ---------------- */
+
+  _onDoubleClick(e) {
+    if (this.tool !== "select") return;
+    const hitEl = e.target?.closest?.(
+      "#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect"
+    );
+    if (!hitEl) return;
+    const refBox = getSvgBBoxInRoot(hitEl, this.svgEl);
+    const yMin = refBox.y - 6;
+    const yMax = refBox.y + refBox.height + 6;
+    this.selected = new Set(
+      this.getInkPaths().filter((el) => {
+        const b = getSvgBBoxInRoot(el, this.svgEl);
+        return b.y + b.height >= yMin && b.y <= yMax;
+      })
+    );
+    this._renderOverlay();
+    this._emitSelection();
+  }
 
   _onPointerDown(e) {
     if (e.button !== 0 && e.pointerType === "mouse") return;

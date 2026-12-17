@@ -156,7 +156,7 @@
             <div class="segmented" id="engine-group">
               <button type="button" class="seg-btn active" data-engine="vtracer">
                 高精細ベクター
-                <small>3×超解像・文字◎</small>
+                <small>4×超解像・文字◎</small>
               </button>
               <button type="button" class="seg-btn" data-engine="centerline">
                 単線ストローク
@@ -195,6 +195,14 @@
               <span>自動ページ切り抜き・台形補正</span>
             </label>
             <label class="check-item">
+              <input id="opt-auto-deskew" type="checkbox" checked />
+              <span>傾きを自動で水平補正</span>
+            </label>
+            <label class="check-item">
+              <input id="opt-clean-margins" type="checkbox" checked />
+              <span>端の影・余白ゴミを自動除去</span>
+            </label>
+            <label class="check-item">
               <input id="opt-remove-lines" type="checkbox" />
               <span>ノート罫線・方眼線を除去</span>
             </label>
@@ -223,9 +231,9 @@
               <div class="control-row">
                 <div class="row-head">
                   <label for="opt-speckle">ノイズ除去 (最小px)</label>
-                  <span id="val-speckle" class="val-badge">4</span>
+                  <span id="val-speckle" class="val-badge">1</span>
                 </div>
-                <input id="opt-speckle" type="range" min="1" max="30" step="1" value="4" />
+                <input id="opt-speckle" type="range" min="0" max="20" step="1" value="1" />
               </div>
 
               <div class="control-row">

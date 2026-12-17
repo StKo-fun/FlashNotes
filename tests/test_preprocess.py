@@ -9,6 +9,7 @@ import pytest
 from app.pipeline.preprocess import (
     PreprocessOptions,
     QualityMode,
+    deskew_document,
     detect_page_corners,
     preprocess_image,
     remove_shadow_and_background,
@@ -169,3 +170,42 @@ def test_remove_lines_clears_ruled_line_pixels_and_keeps_crossings() -> None:
     )
     assert without_lines.ink_mask[90, 800] == 0
     assert np.any(without_lines.ink_mask[410:425, 650:700] > 0)
+
+
+def test_deskew_document_levels_tilted_text() -> None:
+    w, h = 700, 500
+    base = np.full((h, w, 3), 255, dtype=np.uint8)
+    for y in range(100, 420, 48):
+        cv2.line(base, (120, y), (580, y), (20, 20, 25), 4, cv2.LINE_AA)
+    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), 2.5, 1.0)
+    tilted = cv2.warpAffine(base, mat, (w, h), borderValue=(255, 255, 255))
+
+    _, leveled, angle = deskew_document(tilted, tilted)
+    assert abs(angle) >= 2.0
+    assert leveled.shape == tilted.shape
+
+
+def test_clean_margins_removes_edge_sliver_and_keeps_punctuation() -> None:
+    w, h = 700, 700
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Stray edge-hugging shadow strip along the bottom
+    cv2.rectangle(img, (20, h - 18), (520, h - 1), (30, 30, 30), -1)
+    # Small punctuation dots near the middle (colon / period)
+    cv2.circle(img, (350, 350), 3, (20, 20, 25), -1)
+    cv2.circle(img, (350, 366), 3, (20, 20, 25), -1)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(
+            quality_mode="high",
+            auto_crop=False,
+            auto_deskew=False,
+            clean_margins=True,
+            min_speckle=1,
+        ),
+    )
+    assert res.hi_scale == 4
+    assert np.sum(res.ink_mask[h - 20 :, :] > 0) == 0
+    assert np.any(res.ink_mask[345:372, 345:356] > 0)
