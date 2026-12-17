@@ -98,6 +98,7 @@ def test_vtracer_supersampled_palette_locked_produces_clean_native_svg() -> None
         ),
     )
     assert prep.hi_scale == 4
+    assert len(prep.hi_color_layers) >= 3
     svg_str, count, colors = vectorize_vtracer(prep, color_mode="color", max_colors=5)
 
     assert count >= 3

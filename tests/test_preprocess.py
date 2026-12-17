@@ -209,3 +209,60 @@ def test_clean_margins_removes_edge_sliver_and_keeps_punctuation() -> None:
     assert res.hi_scale == 4
     assert np.sum(res.ink_mask[h - 20 :, :] > 0) == 0
     assert np.any(res.ink_mask[345:372, 345:356] > 0)
+
+
+def test_open_notebook_spine_and_book_arch_removal() -> None:
+    w, h = 1000, 750
+    img = np.full((h, w, 3), 248, dtype=np.uint8)
+    # Dotted faint Campus ruled lines across both pages
+    for y in range(100, 660, 48):
+        for x in range(40, 960, 14):
+            cv2.circle(img, (x, y), 1, (205, 208, 212), -1)
+    # Center vertical binding stitch / crease
+    for y in range(15, h - 15, 16):
+        cv2.line(img, (500, y), (500, min(h - 1, y + 8)), (150, 152, 156), 2)
+    # Bottom curved book-edge arch inside outer 9%
+    cv2.line(img, (40, h - 38), (500, h - 22), (35, 35, 38), 5)
+    cv2.line(img, (500, h - 22), (960, h - 38), (35, 35, 38), 5)
+    # Real handwritten stroke on left page
+    cv2.line(img, (160, 200), (360, 240), (20, 20, 25), 5, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(
+            quality_mode="high",
+            remove_lines=True,
+            auto_crop=False,
+            auto_deskew=False,
+            clean_margins=True,
+        ),
+    )
+    # Center binding stitch removed
+    assert np.sum(res.ink_mask[100:650, 494:507] > 0) == 0
+    # Bottom book-edge arch removed
+    assert np.sum(res.ink_mask[h - 50 :, :] > 0) == 0
+    # Handwritten stroke preserved
+    assert np.sum(res.ink_mask[190:250, 155:365] > 0) > 400
+
+
+def test_hue_angle_merges_pink_halo_into_single_red_layer() -> None:
+    w, h = 600, 400
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Red handwritten curve with anti-aliased pink edge + black title
+    cv2.putText(img, "Title", (80, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (20, 20, 25), 5, cv2.LINE_AA)
+    cv2.circle(img, (380, 220), 60, (60, 60, 215), 5, cv2.LINE_AA)
+    cv2.line(img, (300, 220), (460, 220), (130, 130, 230), 3, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", color_mode="color", max_colors=5, auto_crop=False),
+    )
+    # Should produce 1 black layer + 1 unified red layer (NOT separate pink halo layers)
+    assert len(res.hi_color_layers) == 2
+    assert len(res.color_layers) == 2

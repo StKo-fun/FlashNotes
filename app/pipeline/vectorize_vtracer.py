@@ -1,10 +1,11 @@
-"""Supersampled VTracer outline vectorizer for crisp kanji, printed text, and handwritten notes."""
+"""Per-layer supersampled VTracer spline vectorizer for smooth, jagged-free SVG output."""
 
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
 
+import cv2
 import numpy as np
 import vtracer
 
@@ -35,113 +36,121 @@ def _parse_translate(transform: str | None) -> tuple[float, float]:
 def vectorize_vtracer(
     prep: PreprocessResult,
     color_mode: str = "color",
-    filter_speckle: int = 2,
-    smoothing: float = 1.6,
+    filter_speckle: int = 1,
+    smoothing: float = 1.8,
     max_colors: int = 5,
 ) -> tuple[str, int, list[str]]:
-    """Trace 3x supersampled ink buffers with VTracer and map paths cleanly back to 1x coordinates."""
-    use_hi = prep.hi_width > 0 and prep.hi_height > 0 and np.any(prep.hi_ink_mask)
-    if not use_hi and not np.any(prep.ink_mask):
+    """Trace each smooth supersampled color layer independently using bw spline fitting."""
+    use_hi_layers = bool(prep.hi_color_layers) and prep.hi_width > 0 and prep.hi_height > 0
+    if use_hi_layers:
+        hi_scale = prep.hi_scale
+        src_w = prep.hi_width
+        src_h = prep.hi_height
+        layers = list(prep.hi_color_layers)
+    elif prep.color_layers:
+        hi_scale = 1
+        src_w = prep.width
+        src_h = prep.height
+        layers = list(prep.color_layers)
+    else:
         svg_empty = build_svg_document(prep.width, prep.height, [], engine="vtracer")
         return svg_empty, 0, []
 
-    hi_scale = prep.hi_scale if use_hi else 1
-    src_w = prep.hi_width if use_hi else prep.width
-    src_h = prep.hi_height if use_hi else prep.height
-    src_mask = prep.hi_ink_mask if use_hi else prep.ink_mask
-    palette = list(prep.hi_palette) if prep.hi_palette else [c for c, _ in prep.color_layers]
-    if color_mode == "monochrome" and palette:
-        palette = [palette[0]]
+    if color_mode == "monochrome" and len(layers) > 1:
+        merged = np.zeros((src_h, src_w), dtype=np.uint8)
+        for _, m in layers:
+            merged = np.maximum(merged, m)
+        layers = [(layers[0][0], merged)]
 
-    # Tune curve fitting for crisp text corners & smooth 4x splines without dropping punctuation
-    length_threshold = max(3.5, min(8.5, 2.2 + float(smoothing) * 0.9))
-    corner_threshold = int(round(max(32.0, min(82.0, 33.0 + float(smoothing) * 8.0))))
-    speckle_hi = max(1, min(6, int(round(filter_speckle)))) if hi_scale >= 3 else max(1, int(round(filter_speckle)))
+    # Draw lighter/chromatic layers first and dark ink last so crisp black strokes stay on top
+    layers = list(reversed(layers))
 
-    is_mono = len(palette) <= 1
-    if is_mono:
-        mono_hex = (palette[0] if palette else "#111827").lower()
-        # Feed crisp pure black-on-transparent RGBA for bw clustering, then recolor to mono_hex
-        bw_rgba = np.full((src_h, src_w, 4), (255, 255, 255, 0), dtype=np.uint8)
-        bw_rgba[src_mask > 0] = (0, 0, 0, 255)
-        cfg = vtracer.Config(
-            clustering="bw",
-            hierarchical="stacked",
-            mode="spline",
-            filter_speckle=speckle_hi,
-            corner_threshold=corner_threshold,
-            length_threshold=length_threshold,
-            max_iterations=10,
-            splice_threshold=45,
-            path_precision=1,
-            optimize=2,
-        )
-        raw_svg = vtracer.convert_pixels(bw_rgba.tobytes(), src_w, src_h, config=cfg)
-    else:
-        src_rgba = prep.hi_rgba if use_hi else prep.cleaned_rgba
-        cfg = vtracer.Config(
-            clustering="color-cluster",
-            hierarchical="stacked",
-            mode="spline",
-            filter_speckle=speckle_hi,
-            color_precision=6,
-            layer_difference=16,
-            corner_threshold=corner_threshold,
-            length_threshold=length_threshold,
-            max_iterations=10,
-            splice_threshold=45,
-            path_precision=1,
-            palette=palette,
-            optimize=2,
-        )
-        raw_svg = vtracer.convert_pixels(src_rgba.tobytes(), src_w, src_h, config=cfg)
+    scale_factor = max(1.0, float(hi_scale) / 2.0)
+    length_threshold = max(4.0, min(10.0, (1.6 + float(smoothing) * 0.95) * scale_factor))
+    corner_threshold = int(round(max(38.0, min(85.0, 42.0 + float(smoothing) * 9.0))))
+    splice_threshold = int(round(max(45.0, min(80.0, 42.0 + float(smoothing) * 8.0))))
+    speckle_hi = max(1, min(6, int(round(filter_speckle))))
+
+    cfg = vtracer.Config(
+        clustering="bw",
+        hierarchical="stacked",
+        mode="spline",
+        filter_speckle=speckle_hi,
+        corner_threshold=corner_threshold,
+        length_threshold=length_threshold,
+        max_iterations=15,
+        splice_threshold=splice_threshold,
+        path_precision=1,
+        optimize=2,
+    )
 
     inv_scale = 1.0 / float(hi_scale)
-    root = ET.fromstring(raw_svg)
     path_elements: list[dict[str, str]] = []
     colors_seen: list[str] = []
     colors_set: set[str] = set()
     idx = 1
 
-    for elem in root.iter():
-        tag = elem.tag.split("}")[-1]
-        if tag != "path":
+    for hex_color, layer_mask in layers:
+        pts = cv2.findNonZero(layer_mask)
+        if pts is None:
             continue
-        d_val = (elem.attrib.get("d") or "").strip()
-        if not d_val:
+        bx, by, bw, bh = cv2.boundingRect(pts)
+        pad = 4 * hi_scale
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(src_w, bx + bw + pad)
+        y1 = min(src_h, by + bh + pad)
+        cw, ch = x1 - x0, y1 - y0
+        if cw <= 0 or ch <= 0:
             continue
 
-        fill_val = (elem.attrib.get("fill") or "#111827").strip()
-        if fill_val.lower() == "none" or is_near_white(fill_val):
-            continue
+        norm_color = hex_color.strip().lower()
+        sub_mask = layer_mask[y0:y1, x0:x1]
+        bw_rgba = np.empty((ch, cw, 4), dtype=np.uint8)
+        bw_rgba[:, :] = (255, 255, 255, 0)
+        bw_rgba[sub_mask > 0] = (0, 0, 0, 255)
 
-        norm_color = mono_hex if is_mono else fill_val.lower()
-        tx, ty = _parse_translate(elem.attrib.get("transform"))
-        d_scaled = transform_path_d(
-            d_val,
-            scale=inv_scale,
-            tx=tx * inv_scale,
-            ty=ty * inv_scale,
-        )
+        raw_svg = vtracer.convert_pixels(bw_rgba.tobytes(), cw, ch, config=cfg)
+        root = ET.fromstring(raw_svg)
 
-        if norm_color not in colors_set:
-            colors_set.add(norm_color)
-            colors_seen.append(norm_color)
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1]
+            if tag != "path":
+                continue
+            d_val = (elem.attrib.get("d") or "").strip()
+            if not d_val:
+                continue
 
-        path_elements.append(
-            {
-                "id": f"vt-{idx}",
-                "data-engine": "vtracer",
-                "fill": norm_color,
-                "stroke": norm_color,
-                "stroke-width": "0",
-                "stroke-linecap": "round",
-                "stroke-linejoin": "round",
-                "paint-order": "stroke fill",
-                "d": d_scaled,
-            }
-        )
-        idx += 1
+            fill_val = (elem.attrib.get("fill") or "").strip()
+            if fill_val.lower() == "none" or is_near_white(fill_val):
+                continue
+
+            tx, ty = _parse_translate(elem.attrib.get("transform"))
+            d_scaled = transform_path_d(
+                d_val,
+                scale=inv_scale,
+                tx=(x0 + tx) * inv_scale,
+                ty=(y0 + ty) * inv_scale,
+            )
+
+            if norm_color not in colors_set:
+                colors_set.add(norm_color)
+                colors_seen.append(norm_color)
+
+            path_elements.append(
+                {
+                    "id": f"vt-{idx}",
+                    "data-engine": "vtracer",
+                    "fill": norm_color,
+                    "stroke": norm_color,
+                    "stroke-width": "0",
+                    "stroke-linecap": "round",
+                    "stroke-linejoin": "round",
+                    "paint-order": "stroke fill",
+                    "d": d_scaled,
+                }
+            )
+            idx += 1
 
     svg_doc = build_svg_document(
         prep.width,
