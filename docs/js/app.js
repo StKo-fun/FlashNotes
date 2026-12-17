@@ -117,6 +117,9 @@ function getCurrentPage() {
 }
 
 function syncCurrentPageFromEditor({ force = false } = {}) {
+  if (editor.flushPendingInk()) {
+    state.currentPageDirty = true;
+  }
   if (!force && !state.currentPageDirty) return;
   const page = state.pages[state.currentPageIndex];
   if (!page) return;
@@ -261,6 +264,7 @@ function setupResponsivePanels() {
 /* ---------------- View Switching, Split Comparison & Paper ---------------- */
 
 function setView(view) {
+  editor.flushPendingInk();
   state.activeView = view;
   document.querySelectorAll("#view-tabs .tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === view);

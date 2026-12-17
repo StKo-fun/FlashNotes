@@ -273,6 +273,35 @@ function buildPressureOutlineSvgD(points, baseWidth) {
   return parts.join(" ");
 }
 
+function computeAnalyticStrokeBBox(points, pad = 0, strokeWidth = 0) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  if (!isFinite(minX)) return null;
+  const totalPad = Math.max(0.75, pad + strokeWidth * 0.5);
+  minX -= totalPad;
+  minY -= totalPad;
+  maxX += totalPad;
+  maxY += totalPad;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    x: minX,
+    y: minY,
+    width: Math.max(0.2, maxX - minX),
+    height: Math.max(0.2, maxY - minY),
+    invMatrix: new DOMMatrix(),
+    sw: strokeWidth,
+  };
+}
+
 export class VectorEditor {
   constructor({
     stageEl,
@@ -333,6 +362,10 @@ export class VectorEditor {
 
     this._bboxCache = new Map();
     this._pressureData = new WeakMap();
+    this._pendingWetStrokes = [];
+    this._wetFlushTimer = null;
+    this._wetFlushDelayMs = 520;
+    this._lastSelectTap = { ts: 0, x: 0, y: 0 };
 
     this._bindEvents();
     this._syncStageMetrics();
@@ -354,6 +387,9 @@ export class VectorEditor {
         if (this.wetCtx) {
           this.wetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
         }
+        if (this._pendingWetStrokes.length > 0) {
+          this._redrawPendingWetCanvas(this.interaction?.kind === "draw" ? this.interaction : null);
+        }
       }
     }
   }
@@ -371,36 +407,53 @@ export class VectorEditor {
       this._resizeObs = new ResizeObserver(() => this._syncStageMetrics());
       this._resizeObs.observe(this.stageEl);
     }
+    window.addEventListener("resize", () => this._syncStageMetrics(), { passive: true });
+    window.addEventListener(
+      "scroll",
+      () => {
+        this._stageRect = this.stageEl.getBoundingClientRect();
+      },
+      { passive: true, capture: true }
+    );
 
-    this.stageEl.addEventListener("pointerdown", (e) => this._onPointerDown(e));
-    this.stageEl.addEventListener("dblclick", (e) => this._onDoubleClick(e));
+    this.stageEl.addEventListener("pointerdown", (e) => this._onPointerDown(e), { passive: false });
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
     window.addEventListener("pointercancel", (e) => this._onPointerCancel(e));
-    this.stageEl.addEventListener("lostpointercapture", (e) => this._onPointerCancel(e));
     this.stageEl.addEventListener("pointerleave", (e) => {
       if (e.pointerType !== "touch" && !this.interaction) {
         this._hideEraserCursor();
       }
     });
 
-    // Block iPadOS Scribble / long-press callout / native pan delays inside canvas stage
+    // Block iPadOS Scribble / double-tap zoom / long-press callout / native pan delays inside canvas stage
     const blockTouchDefault = (e) => {
-      if (e.target.closest?.(".tool-dock, .eraser-quick-bar, .empty-hero, button, input, select")) return;
+      if (
+        e.target?.closest?.(
+          ".tool-dock, .eraser-quick-bar, .empty-hero, .split-compare-view, .image-compare-view, .loading-overlay, button, input, select, a, label"
+        )
+      ) {
+        return;
+      }
       if (e.cancelable) e.preventDefault();
     };
     this.stageEl.addEventListener("touchstart", blockTouchDefault, { passive: false });
     this.stageEl.addEventListener("touchmove", blockTouchDefault, { passive: false });
+    this.stageEl.addEventListener("touchend", blockTouchDefault, { passive: false });
     this.stageEl.addEventListener("contextmenu", (e) => e.preventDefault());
 
     const clearAllInputs = () => {
       this.touchPointers.clear();
       this.pinchState = null;
       this.mousePointerActive = false;
-      if (this.activePenId !== null || this.interaction) {
+      if (this.interaction?.kind === "draw" && this.interaction.points?.length >= 1) {
+        this._finishDrawing(this.interaction);
+        this.interaction = null;
+      } else if (this.activePenId !== null || this.interaction) {
         this._cancelActiveInteraction();
       }
       this.activePenId = null;
+      this.flushPendingInk();
       this._hideEraserCursor();
     };
     window.addEventListener("blur", clearAllInputs);
@@ -412,6 +465,7 @@ export class VectorEditor {
       "wheel",
       (e) => {
         e.preventDefault();
+        this.flushPendingInk();
         this._syncStageMetrics();
         const rect = this._stageRect;
         const cx = e.clientX - rect.left;
@@ -464,6 +518,9 @@ export class VectorEditor {
   }
 
   setTool(tool) {
+    if (this.tool !== tool) {
+      this.flushPendingInk();
+    }
     this.tool = tool;
     this.stageEl.classList.toggle("ink-passthrough", tool !== "select");
     this.stageEl.style.cursor =
@@ -527,6 +584,10 @@ export class VectorEditor {
   }
 
   loadInkContent({ width, height, inkHtml, engine = "drawn", resetZoom = true }) {
+    clearTimeout(this._wetFlushTimer);
+    this._wetFlushTimer = null;
+    this._pendingWetStrokes = [];
+    this._clearWetCanvas();
     this.setDimensions(width, height);
     this.inkLayer.setAttribute("data-engine", engine);
     this.inkLayer.innerHTML = inkHtml;
@@ -542,6 +603,7 @@ export class VectorEditor {
   }
 
   getPageSnapshot() {
+    this.flushPendingInk();
     return {
       width: this.width,
       height: this.height,
@@ -554,6 +616,9 @@ export class VectorEditor {
 
   loadPageSnapshot(snapshot, { resetZoom = true } = {}) {
     if (!snapshot) return;
+    clearTimeout(this._wetFlushTimer);
+    this._wetFlushTimer = null;
+    this._pendingWetStrokes = [];
     this._clearWetCanvas();
     this.interaction = null;
     this.pinchState = null;
@@ -572,15 +637,16 @@ export class VectorEditor {
   }
 
   getInkPaths() {
+    this.flushPendingInk();
     return Array.from(this.inkLayer.querySelectorAll("path, polyline, polygon, line, circle, ellipse, rect"));
   }
 
   getPathCount() {
-    return this.inkLayer.childElementCount;
+    return this.inkLayer.childElementCount + this._pendingWetStrokes.length;
   }
 
   hasContent() {
-    return Boolean(this.inkLayer.firstElementChild);
+    return Boolean(this.inkLayer.firstElementChild || this._pendingWetStrokes.length > 0);
   }
 
   applyTransform() {
@@ -589,6 +655,7 @@ export class VectorEditor {
   }
 
   setZoom(newZoom, pivotX = null, pivotY = null) {
+    this.flushPendingInk();
     this._syncStageMetrics();
     const clamped = clamp(newZoom, 0.15, 6.0);
     const rect = this._stageRect;
@@ -606,6 +673,7 @@ export class VectorEditor {
   }
 
   fitToScreen() {
+    this.flushPendingInk();
     this._syncStageMetrics();
     const rect = this._stageRect;
     const padX = rect.width < 640 ? 16 : 36;
@@ -698,7 +766,7 @@ export class VectorEditor {
   }
 
   canUndo() {
-    return this.historyIdx >= 0;
+    return this.historyIdx >= 0 || this._pendingWetStrokes.length > 0;
   }
 
   canRedo() {
@@ -716,6 +784,7 @@ export class VectorEditor {
   }
 
   undo() {
+    this.flushPendingInk();
     if (!this.canUndo()) return;
     const cmd = this.cmdHistory[this.historyIdx--];
     if (cmd.type === "add") {
@@ -746,6 +815,7 @@ export class VectorEditor {
   }
 
   redo() {
+    this.flushPendingInk();
     if (!this.canRedo()) return;
     const cmd = this.cmdHistory[++this.historyIdx];
     if (cmd.type === "add") {
@@ -786,18 +856,21 @@ export class VectorEditor {
   }
 
   selectAll() {
+    this.flushPendingInk();
     this.selected = new Set(this.getInkPaths());
     this._renderOverlay();
     this._emitSelection();
   }
 
   deselectAll() {
+    this.flushPendingInk();
     this.selected.clear();
     this._renderOverlay();
     this._emitSelection();
   }
 
   selectSameColor(targetColor = null) {
+    this.flushPendingInk();
     const paths = this.getInkPaths();
     let refColor = targetColor;
     if (!refColor && this.selected.size > 0) {
@@ -1035,7 +1108,11 @@ export class VectorEditor {
     const inter = this.interaction;
     if (!inter) return;
     if (inter.kind === "draw") {
-      this._clearWetCanvas();
+      if (this._pendingWetStrokes.length > 0) {
+        this._redrawPendingWetCanvas(null);
+      } else {
+        this._clearWetCanvas();
+      }
     } else if (inter.kind === "eraser" && inter.removedEntries?.length) {
       // Restore partial erasures if gesture aborted unexpectedly
       for (let i = inter.removedEntries.length - 1; i >= 0; i--) {
@@ -1049,11 +1126,7 @@ export class VectorEditor {
     this.interaction = null;
   }
 
-  _onDoubleClick(e) {
-    if (this.tool !== "select") return;
-    const hitEl = e.target?.closest?.(
-      "#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect"
-    );
+  _selectHorizontalLineFromElement(hitEl) {
     if (!hitEl) return;
     const refBox = this._getCachedBBox(hitEl);
     if (!refBox) return;
@@ -1070,20 +1143,42 @@ export class VectorEditor {
   }
 
   _onPointerDown(e) {
+    if (
+      e.target?.closest?.(
+        ".empty-hero, .split-compare-view, .image-compare-view, .loading-overlay, button, input, select, a, label"
+      )
+    ) {
+      return;
+    }
     if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (e.cancelable) e.preventDefault();
+
     const now = performance.now();
-    this._syncStageMetrics();
-    this._pruneStaleTouches(now);
+    if (!this._stageRect || this._stageRect.width <= 0) {
+      this._syncStageMetrics();
+    }
+    if (this.touchPointers.size > 0) {
+      this._pruneStaleTouches(now);
+    }
 
     if (e.pointerType === "pen") {
-      // Hardware Apple Pencil preempts any resting palm touches or accidental touch pans/pinches
+      // Pause deferred SVG flush immediately when pen touches down while drawing
+      if (this.tool === "pen" || this.tool === "marker") {
+        clearTimeout(this._wetFlushTimer);
+        this._wetFlushTimer = null;
+      }
+      // Hardware Apple Pencil unconditionally preempts resting palms & touch gestures
       this.touchPointers.clear();
       this.pinchState = null;
-      if (this.interaction && this.interaction.pointerType !== "pen") {
-        this._cancelActiveInteraction();
+      if (this.interaction) {
+        if (this.interaction.kind === "draw" && this.interaction.points?.length >= 1) {
+          this._finishDrawing(this.interaction);
+          this.interaction = null;
+        } else {
+          this._cancelActiveInteraction();
+        }
       }
       this.activePenId = e.pointerId;
-      try { this.stageEl.setPointerCapture?.(e.pointerId); } catch {}
     } else if (e.pointerType === "touch") {
       // Reject palm/finger touches while Apple Pencil is active or within post-lift cooldown
       if (this.activePenId !== null || now - this.lastPenUpTime < PALM_COOLDOWN_MS) {
@@ -1093,6 +1188,7 @@ export class VectorEditor {
 
       if (this.touchPointers.size === 2) {
         this._cancelActiveInteraction();
+        this.flushPendingInk();
         const pts = Array.from(this.touchPointers.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const rect = this._stageRect;
@@ -1108,8 +1204,11 @@ export class VectorEditor {
       }
       if (this.touchPointers.size > 2) return;
     } else {
+      if (this.tool === "pen" || this.tool === "marker") {
+        clearTimeout(this._wetFlushTimer);
+        this._wetFlushTimer = null;
+      }
       this.mousePointerActive = true;
-      try { this.stageEl.setPointerCapture?.(e.pointerId); } catch {}
     }
 
     const isDrawingOrErasingTool = this.tool === "pen" || this.tool === "marker" || this.tool === "eraser";
@@ -1118,6 +1217,7 @@ export class VectorEditor {
       this.spacePressed ||
       (this.pencilOnly && isDrawingOrErasingTool && e.pointerType === "touch")
     ) {
+      this.flushPendingInk();
       this.interaction = {
         kind: "pan",
         pointerId: e.pointerId,
@@ -1136,6 +1236,9 @@ export class VectorEditor {
       this._startDrawing(svgPt, e);
       return;
     }
+
+    // All non-draw tools operate on SVG DOM paths; flush any wet batch synchronously first
+    this.flushPendingInk();
 
     if (this.tool === "eraser") {
       this._updateEraserCursor(e.clientX, e.clientY);
@@ -1166,6 +1269,15 @@ export class VectorEditor {
       "#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect"
     );
     if (hitEl) {
+      const isDoubleTap =
+        !e.shiftKey &&
+        now - this._lastSelectTap.ts < 320 &&
+        Math.hypot(e.clientX - this._lastSelectTap.x, e.clientY - this._lastSelectTap.y) < 18;
+      this._lastSelectTap = { ts: now, x: e.clientX, y: e.clientY };
+      if (isDoubleTap) {
+        this._selectHorizontalLineFromElement(hitEl);
+        return;
+      }
       if (e.shiftKey) {
         if (this.selected.has(hitEl)) this.selected.delete(hitEl);
         else this.selected.add(hitEl);
@@ -1181,6 +1293,8 @@ export class VectorEditor {
       this._startMoveSelected(svgPt, e);
       return;
     }
+
+    this._lastSelectTap = { ts: 0, x: 0, y: 0 };
 
     const box = this._computeSelectionBBox();
     if (
@@ -1332,7 +1446,6 @@ export class VectorEditor {
     }
 
     if (this.interaction && this.interaction.pointerId === e.pointerId) {
-      // If drawing already captured points on pen cancel/lostcapture, commit cleanly instead of losing ink!
       if (this.interaction.kind === "draw" && this.interaction.points.length >= 1) {
         this._finishDrawing(this.interaction);
         this.interaction = null;
@@ -1360,13 +1473,14 @@ export class VectorEditor {
     this.interaction = null;
 
     if (inter.kind === "draw") {
-      // Flush any trailing coalesced samples cleanly
+      // Process coalesced samples if present AND always capture exact final lift-off coordinate e
       const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
       if (coalesced && coalesced.length > 0) {
         for (const s of coalesced) {
-          this._appendDrawSample(inter, s);
+          this._appendDrawSample(inter, s, { isFinal: false });
         }
       }
+      this._appendDrawSample(inter, e, { isFinal: true });
       this._finishDrawing(inter);
       return;
     }
@@ -1424,31 +1538,130 @@ export class VectorEditor {
     }
   }
 
-  /* ---------------- 120fps Wet-Ink Canvas Drawing ---------------- */
+  /* ---------------- Zero-Lag Wet-Ink Canvas + Deferred Batch SVG Commit ---------------- */
+
+  _scheduleWetFlush(delayMs = this._wetFlushDelayMs) {
+    clearTimeout(this._wetFlushTimer);
+    if (this._pendingWetStrokes.length === 0) {
+      this._wetFlushTimer = null;
+      return;
+    }
+    this._wetFlushTimer = setTimeout(() => {
+      this._wetFlushTimer = null;
+      if (this.isInteracting()) {
+        this._scheduleWetFlush(220);
+        return;
+      }
+      this.flushPendingInk();
+    }, delayMs);
+  }
+
+  _drawPendingStrokeOnCtx(ctx, s) {
+    ctx.globalAlpha = s.opacity;
+    if (typeof Path2D !== "undefined") {
+      try {
+        if (!s.path2d) s.path2d = new Path2D(s.dStr);
+        if (s.isPressurePen) {
+          ctx.fillStyle = s.color;
+          ctx.fill(s.path2d);
+        } else {
+          ctx.strokeStyle = s.color;
+          ctx.lineWidth = s.baseWidth;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.stroke(s.path2d);
+        }
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
+    const pts = s.simpPts;
+    if (!pts || !pts.length) return;
+    ctx.strokeStyle = s.color;
+    ctx.fillStyle = s.color;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (pts.length === 1) {
+      const r = s.isPressurePen ? radiusForPressure(s.baseWidth, pts[0].p) : s.baseWidth * 0.5;
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, Math.max(0.4, r), 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+    ctx.lineWidth = s.baseWidth;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    ctx.stroke();
+  }
+
+  _redrawPendingWetCanvas(activeInter = null) {
+    if (!this.wetCtx || !this.wetCanvasEl) return;
+    this._clearWetCanvas();
+    const ctx = this.wetCtx;
+    ctx.save();
+    ctx.translate(this.panX, this.panY);
+    ctx.scale(this.zoom, this.zoom);
+
+    for (let i = 0; i < this._pendingWetStrokes.length; i++) {
+      this._drawPendingStrokeOnCtx(ctx, this._pendingWetStrokes[i]);
+    }
+
+    if (activeInter && activeInter.points?.length > 0) {
+      const pts = activeInter.points;
+      ctx.globalAlpha = activeInter.opacity;
+      ctx.strokeStyle = activeInter.color;
+      ctx.fillStyle = activeInter.color;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      if (pts.length === 1) {
+        const r = activeInter.isPressurePen
+          ? radiusForPressure(activeInter.baseWidth, pts[0].p)
+          : Math.max(0.4, activeInter.baseWidth * 0.5);
+        ctx.beginPath();
+        ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.lineWidth = activeInter.baseWidth;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length - 1; i++) {
+          const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+          const my = (pts[i].y + pts[i + 1].y) * 0.5;
+          ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last.x, last.y);
+        ctx.stroke();
+      }
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
 
   _startDrawing(svgPt, e) {
+    clearTimeout(this._wetFlushTimer);
+    this._wetFlushTimer = null;
+
     const isMarker = this.tool === "marker";
     const isPressurePen =
       !isMarker && this.usePressure && (e.pointerType === "pen" || (e.pressure > 0 && e.pressure !== 0.5));
     const baseW = isMarker ? Math.max(12, this.penStyle.width * 3.5) : this.penStyle.width;
-    const p0 = e.pressure > 0 ? e.pressure : 0.5;
+    const hasInitialPressure = e.pressure > 0;
+    const p0 = hasInitialPressure
+      ? clamp(e.pressure, 0.08, 1.0)
+      : e.pointerType === "pen"
+        ? 0.30
+        : 0.50;
+    const opacity = isMarker ? 0.35 : this.penStyle.opacity;
     const pt0 = { x: svgPt.x, y: svgPt.y, p: p0 };
     const st0 = this.svgToStage(svgPt.x, svgPt.y);
 
-    if (this.wetCanvasEl && this.wetCtx) {
-      this._clearWetCanvas();
-      this.wetCanvasEl.style.opacity = isMarker ? "0.35" : this.penStyle.opacity.toFixed(2);
-      const rPx = isPressurePen ? radiusForPressure(baseW, p0) * this.zoom : Math.max(0.5, baseW * 0.5 * this.zoom);
-      this.wetCtx.fillStyle = this.penStyle.color;
-      this.wetCtx.strokeStyle = this.penStyle.color;
-      this.wetCtx.lineCap = "round";
-      this.wetCtx.lineJoin = "round";
-      this.wetCtx.beginPath();
-      this.wetCtx.arc(st0.x, st0.y, Math.max(0.6, rPx), 0, Math.PI * 2);
-      this.wetCtx.fill();
-    }
-
-    this.interaction = {
+    const inter = {
       kind: "draw",
       pointerId: e.pointerId,
       pointerType: e.pointerType,
@@ -1456,39 +1669,85 @@ export class VectorEditor {
       isPressurePen,
       color: this.penStyle.color,
       baseWidth: baseW,
-      opacity: isMarker ? 0.35 : this.penStyle.opacity,
+      opacity,
+      needsInitialPressureSync: e.pointerType === "pen" && !hasInitialPressure,
       points: [pt0],
       smoothedPt: { ...pt0 },
       lastMidScreen: { ...st0 },
       lastScreen: { ...st0 },
     };
+    this.interaction = inter;
+
+    if (this.wetCanvasEl && this.wetCtx) {
+      this.wetCanvasEl.style.opacity = "1";
+      if (isMarker || opacity < 0.99) {
+        this._redrawPendingWetCanvas(inter);
+      } else {
+        const rPx = isPressurePen
+          ? radiusForPressure(baseW, p0) * this.zoom
+          : Math.max(0.5, baseW * 0.5 * this.zoom);
+        this.wetCtx.globalAlpha = 1;
+        this.wetCtx.fillStyle = this.penStyle.color;
+        this.wetCtx.strokeStyle = this.penStyle.color;
+        this.wetCtx.lineCap = "round";
+        this.wetCtx.lineJoin = "round";
+        this.wetCtx.beginPath();
+        this.wetCtx.arc(st0.x, st0.y, Math.max(0.6, rPx), 0, Math.PI * 2);
+        this.wetCtx.fill();
+      }
+    }
   }
 
-  _appendDrawSample(inter, ev) {
+  _appendDrawSample(inter, ev, { isFinal = false } = {}) {
     const rawSvg = this.clientToSvg(ev.clientX, ev.clientY);
     const pts = inter.points;
     const last = pts[pts.length - 1];
-    const minStep = Math.max(0.16, 0.50 / this.zoom);
+    const minStep = isFinal ? 0.03 / this.zoom : Math.max(0.06, 0.22 / this.zoom);
     const dx = rawSvg.x - last.x;
     const dy = rawSvg.y - last.y;
     const svgDist = Math.hypot(dx, dy);
-    if (svgDist < minStep) return;
 
-    // Velocity-adaptive EMA stabilization: responsive at high speed, steady on slow small glyphs
+    if (svgDist < minStep) {
+      if (isFinal && this.wetCtx && !inter.isMarker && inter.opacity >= 0.99) {
+        const tailDist = Math.hypot(inter.lastScreen.x - inter.lastMidScreen.x, inter.lastScreen.y - inter.lastMidScreen.y);
+        if (tailDist > 0.05) {
+          this.wetCtx.strokeStyle = inter.color;
+          this.wetCtx.lineWidth = inter.isPressurePen
+            ? Math.max(0.8, radiusForPressure(inter.baseWidth, last.p) * 2 * this.zoom)
+            : Math.max(0.8, inter.baseWidth * this.zoom);
+          this.wetCtx.beginPath();
+          this.wetCtx.moveTo(inter.lastMidScreen.x, inter.lastMidScreen.y);
+          this.wetCtx.lineTo(inter.lastScreen.x, inter.lastScreen.y);
+          this.wetCtx.stroke();
+          inter.lastMidScreen = { ...inter.lastScreen };
+        }
+      }
+      return;
+    }
+
+    // Minimal-lag EMA stabilization; snap to exact pointerup position on lift-off
     const screenDist = svgDist * this.zoom;
-    const alpha = clamp(0.60 + screenDist * 0.06, 0.60, 0.94);
-    const sx = inter.smoothedPt.x + (rawSvg.x - inter.smoothedPt.x) * alpha;
-    const sy = inter.smoothedPt.y + (rawSvg.y - inter.smoothedPt.y) * alpha;
-    const rawP = ev.pressure > 0 ? ev.pressure : inter.smoothedPt.p;
-    const sp = inter.smoothedPt.p + (rawP - inter.smoothedPt.p) * 0.45;
+    const alpha = isFinal ? 1.0 : clamp(0.78 + screenDist * 0.06, 0.78, 0.98);
+    const sx = isFinal ? rawSvg.x : inter.smoothedPt.x + (rawSvg.x - inter.smoothedPt.x) * alpha;
+    const sy = isFinal ? rawSvg.y : inter.smoothedPt.y + (rawSvg.y - inter.smoothedPt.y) * alpha;
+    const rawP = ev.pressure > 0 ? clamp(ev.pressure, 0.05, 1.0) : inter.smoothedPt.p;
+    if (inter.needsInitialPressureSync && ev.pressure > 0) {
+      inter.needsInitialPressureSync = false;
+      pts[0].p = pts[0].p * 0.3 + rawP * 0.7;
+    }
+    const sp = inter.smoothedPt.p + (rawP - inter.smoothedPt.p) * 0.55;
     inter.smoothedPt = { x: sx, y: sy, p: sp };
     const nextPt = { x: sx, y: sy, p: sp };
     pts.push(nextPt);
 
     if (this.wetCtx) {
+      if (inter.isMarker || inter.opacity < 0.99) {
+        this._redrawPendingWetCanvas(inter);
+        return;
+      }
       const curSt = this.svgToStage(sx, sy);
       const prevSt = inter.lastScreen;
-      const midSt = { x: (prevSt.x + curSt.x) * 0.5, y: (prevSt.y + curSt.y) * 0.5 };
+      const endSt = isFinal ? curSt : { x: (prevSt.x + curSt.x) * 0.5, y: (prevSt.y + curSt.y) * 0.5 };
       const segW = inter.isPressurePen
         ? Math.max(0.8, radiusForPressure(inter.baseWidth, sp) * 2 * this.zoom)
         : Math.max(0.8, inter.baseWidth * this.zoom);
@@ -1496,9 +1755,9 @@ export class VectorEditor {
       this.wetCtx.lineWidth = segW;
       this.wetCtx.beginPath();
       this.wetCtx.moveTo(inter.lastMidScreen.x, inter.lastMidScreen.y);
-      this.wetCtx.quadraticCurveTo(prevSt.x, prevSt.y, midSt.x, midSt.y);
+      this.wetCtx.quadraticCurveTo(prevSt.x, prevSt.y, endSt.x, endSt.y);
       this.wetCtx.stroke();
-      inter.lastMidScreen = midSt;
+      inter.lastMidScreen = endSt;
       inter.lastScreen = curSt;
     }
   }
@@ -1509,60 +1768,146 @@ export class VectorEditor {
     const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
     const samples = coalesced && coalesced.length > 0 ? coalesced : [e];
     for (const s of samples) {
-      this._appendDrawSample(inter, s);
+      this._appendDrawSample(inter, s, { isFinal: false });
     }
   }
 
   _finishDrawing(inter) {
-    this._clearWetCanvas();
-    if (this.wetCanvasEl) this.wetCanvasEl.style.opacity = "1";
-
     const rawPts = inter.points;
     if (!rawPts || rawPts.length === 0) return;
 
-    const simpPts = simplifyStrokePoints(rawPts, Math.max(0.10, 0.25 / this.zoom));
-    const pathEl = document.createElementNS(SVG_NS, "path");
-    pathEl.setAttribute("id", `draw-${Date.now().toString(36)}-${this.idCounter++}`);
+    const prevCanUndo = this.canUndo();
+    const wasEmpty = !this.hasContent();
+    const simpPts = simplifyStrokePoints(rawPts, Math.max(0.08, 0.20 / this.zoom));
+    const isPressureStroke = inter.isPressurePen && simpPts.length >= 1;
+    const dStr = isPressureStroke
+      ? buildPressureOutlineSvgD(simpPts, inter.baseWidth)
+      : pointsToSmoothSvgD(simpPts);
+    const analyticBBox = isPressureStroke
+      ? computeAnalyticStrokeBBox(simpPts, Math.max(1.5, inter.baseWidth * 0.85), 0)
+      : computeAnalyticStrokeBBox(simpPts, 0.75, inter.baseWidth);
 
-    if (inter.isPressurePen && simpPts.length >= 2) {
-      const dStr = buildPressureOutlineSvgD(simpPts, inter.baseWidth);
-      pathEl.setAttribute("data-engine", "pen-pressure");
-      pathEl.setAttribute("data-base-width", inter.baseWidth.toFixed(2));
-      pathEl.setAttribute("fill", inter.color);
-      pathEl.setAttribute("stroke", inter.color);
-      pathEl.setAttribute("stroke-width", "0");
-      pathEl.setAttribute("stroke-linejoin", "round");
-      pathEl.setAttribute("stroke-linecap", "round");
-      pathEl.setAttribute("paint-order", "stroke fill");
-      pathEl.setAttribute("d", dStr);
-      this._pressureData.set(pathEl, { points: simpPts, baseWidth: inter.baseWidth });
-    } else {
-      pathEl.setAttribute("data-engine", "drawn");
-      pathEl.setAttribute("fill", "none");
-      pathEl.setAttribute("stroke", inter.color);
-      pathEl.setAttribute("stroke-width", inter.baseWidth.toFixed(2));
-      pathEl.setAttribute("stroke-linecap", "round");
-      pathEl.setAttribute("stroke-linejoin", "round");
-      pathEl.setAttribute("d", pointsToSmoothSvgD(simpPts));
+    if (this.historyIdx < this.cmdHistory.length - 1) {
+      this.cmdHistory = this.cmdHistory.slice(0, this.historyIdx + 1);
     }
 
-    if (inter.opacity < 0.99) {
-      pathEl.setAttribute("opacity", inter.opacity.toFixed(2));
+    const strokeDesc = {
+      id: `draw-${Date.now().toString(36)}-${this.idCounter++}`,
+      simpPts,
+      dStr,
+      analyticBBox,
+      isMarker: inter.isMarker,
+      isPressurePen: isPressureStroke,
+      color: inter.color,
+      baseWidth: inter.baseWidth,
+      opacity: inter.opacity,
+      path2d: null,
+    };
+    this._pendingWetStrokes.push(strokeDesc);
+
+    if (inter.isMarker || inter.opacity < 0.99) {
+      this._redrawPendingWetCanvas(null);
     }
 
-    let nextSibling = null;
-    if (inter.isMarker && this.inkLayer.firstChild) {
-      nextSibling = this.inkLayer.firstChild;
-      this.inkLayer.insertBefore(pathEl, nextSibling);
-    } else {
-      this.inkLayer.appendChild(pathEl);
+    if (!prevCanUndo) {
+      this.onHistoryChange(true, false);
+    }
+    if (wasEmpty) {
+      this.onContentChange();
     }
 
-    this._getCachedBBox(pathEl);
-    this._pushCommand({
-      type: "add",
-      entries: [{ el: pathEl, parent: this.inkLayer, nextSibling }],
-    });
+    this._scheduleWetFlush(inter.isMarker ? 180 : this._wetFlushDelayMs);
+  }
+
+  flushPendingInk() {
+    clearTimeout(this._wetFlushTimer);
+    this._wetFlushTimer = null;
+
+    if (this._pendingWetStrokes.length === 0) {
+      return false;
+    }
+
+    const batch = this._pendingWetStrokes;
+    this._pendingWetStrokes = [];
+    const fgFrag = document.createDocumentFragment();
+    const bgMarkers = [];
+    const cmds = [];
+
+    for (let i = 0; i < batch.length; i++) {
+      const s = batch[i];
+      const pathEl = document.createElementNS(SVG_NS, "path");
+      pathEl.setAttribute("id", s.id);
+      if (s.isPressurePen) {
+        pathEl.setAttribute("data-engine", "pen-pressure");
+        pathEl.setAttribute("data-base-width", s.baseWidth.toFixed(2));
+        pathEl.setAttribute("fill", s.color);
+        pathEl.setAttribute("stroke", s.color);
+        pathEl.setAttribute("stroke-width", "0");
+        pathEl.setAttribute("stroke-linejoin", "round");
+        pathEl.setAttribute("stroke-linecap", "round");
+        pathEl.setAttribute("paint-order", "stroke fill");
+        pathEl.setAttribute("d", s.dStr);
+        this._pressureData.set(pathEl, { points: s.simpPts, baseWidth: s.baseWidth });
+      } else {
+        pathEl.setAttribute("data-engine", "drawn");
+        pathEl.setAttribute("fill", "none");
+        pathEl.setAttribute("stroke", s.color);
+        pathEl.setAttribute("stroke-width", s.baseWidth.toFixed(2));
+        pathEl.setAttribute("stroke-linecap", "round");
+        pathEl.setAttribute("stroke-linejoin", "round");
+        pathEl.setAttribute("d", s.dStr);
+      }
+      if (s.opacity < 0.99) {
+        pathEl.setAttribute("opacity", s.opacity.toFixed(2));
+      }
+      if (s.analyticBBox) {
+        this._bboxCache.set(pathEl, s.analyticBBox);
+      }
+
+      if (s.isMarker) {
+        bgMarkers.push({ el: pathEl, s });
+      } else {
+        fgFrag.appendChild(pathEl);
+        cmds.push({
+          type: "add",
+          entries: [{ el: pathEl, parent: this.inkLayer, nextSibling: null }],
+        });
+      }
+    }
+
+    for (let i = 0; i < bgMarkers.length; i++) {
+      const { el } = bgMarkers[i];
+      const nextSibling = this.inkLayer.firstChild || null;
+      if (nextSibling) {
+        this.inkLayer.insertBefore(el, nextSibling);
+      } else {
+        this.inkLayer.appendChild(el);
+      }
+      cmds.unshift({
+        type: "add",
+        entries: [{ el, parent: this.inkLayer, nextSibling }],
+      });
+    }
+
+    if (fgFrag.childNodes.length > 0) {
+      this.inkLayer.appendChild(fgFrag);
+    }
+
+    this._clearWetCanvas();
+
+    if (this.historyIdx < this.cmdHistory.length - 1) {
+      this.cmdHistory = this.cmdHistory.slice(0, this.historyIdx + 1);
+    }
+    for (let i = 0; i < cmds.length; i++) {
+      this.cmdHistory.push(cmds[i]);
+      if (this.cmdHistory.length > MAX_HISTORY) {
+        this.cmdHistory.shift();
+      }
+    }
+    this.historyIdx = this.cmdHistory.length - 1;
+    this.onHistoryChange(this.canUndo(), this.canRedo());
+    this.onContentChange();
+    return true;
   }
 
   /* ---------------- Adjustable Swept-Capsule Spatial Eraser ---------------- */

@@ -957,7 +957,7 @@ input[type="color"] {
   -webkit-user-drag: none;
 }
 
-.canvas-stage.ink-passthrough #ink-layer {
+.canvas-stage.ink-passthrough .viewport-transform {
   pointer-events: none;
 }
 
@@ -968,7 +968,11 @@ input[type="color"] {
   height: 100%;
   pointer-events: none;
   z-index: 4;
-  will-change: contents;
+  transform: translateZ(0);
+  -webkit-transform: translateZ(0);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  contain: strict;
 }
 
 .eraser-cursor {
@@ -997,6 +1001,7 @@ input[type="color"] {
   border-radius: 6px;
   overflow: hidden;
   position: relative;
+  contain: layout paint;
 }
 
 .paper-white { background: #ffffff; }
