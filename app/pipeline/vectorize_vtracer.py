@@ -1,4 +1,4 @@
-"""VTracer outline vectorizer with clean transparent output and editable attributes."""
+"""VTracer outline vectorizer with palette locking and clean transparent SVG output."""
 
 from __future__ import annotations
 
@@ -39,48 +39,34 @@ def vectorize_vtracer(
     smoothing: float = 1.6,
     max_colors: int = 5,
 ) -> tuple[str, int, list[str]]:
-    """Run VTracer on the cleaned RGBA image and normalize into an editable SVG."""
+    """Run palette-locked VTracer on cleaned RGBA pixels and normalize into an editable SVG."""
     if not np.any(prep.ink_mask):
         svg_empty = build_svg_document(prep.width, prep.height, [], engine="vtracer")
         return svg_empty, 0, []
 
-    # Map smoothing (0.5..5.0) to VTracer length_threshold / corner_threshold
     length_threshold = max(3.5, min(10.0, 2.5 + float(smoothing) * 1.4))
     corner_threshold = int(round(max(30.0, min(90.0, 45.0 + float(smoothing) * 9.0))))
 
-    if color_mode == "monochrome":
-        # VTracer clustering='bw' works on luminance, so pass white background for bw
-        # or pass color-cluster on single-color RGBA. Passing RGBA with color-cluster
-        # guarantees exact mono_color preservation & zero white background!
-        cfg = vtracer.Config(
-            clustering="color-cluster",
-            hierarchical="stacked",
-            mode="spline",
-            filter_speckle=max(0, int(filter_speckle)),
-            color_precision=6,
-            layer_difference=16,
-            corner_threshold=corner_threshold,
-            length_threshold=length_threshold,
-            max_iterations=10,
-            splice_threshold=45,
-            path_precision=2,
-            max_colors=2,
-        )
-    else:
-        cfg = vtracer.Config(
-            clustering="color-cluster",
-            hierarchical="stacked",
-            mode="spline",
-            filter_speckle=max(0, int(filter_speckle)),
-            color_precision=6,
-            layer_difference=16,
-            corner_threshold=corner_threshold,
-            length_threshold=length_threshold,
-            max_iterations=10,
-            splice_threshold=45,
-            path_precision=2,
-            max_colors=max(2, min(16, int(max_colors))),
-        )
+    palette = [hex_color for hex_color, _ in prep.color_layers]
+    if color_mode == "monochrome" and palette:
+        palette = [palette[0]]
+
+    cfg = vtracer.Config(
+        clustering="color-cluster",
+        hierarchical="stacked",
+        mode="spline",
+        filter_speckle=max(0, int(filter_speckle)),
+        color_precision=6,
+        layer_difference=16,
+        corner_threshold=corner_threshold,
+        length_threshold=length_threshold,
+        max_iterations=10,
+        splice_threshold=45,
+        path_precision=2,
+        palette=palette if palette else None,
+        max_colors=None if palette else max(2, min(16, int(max_colors))),
+        optimize=2,
+    )
 
     raw_svg = vtracer.convert_pixels(
         prep.cleaned_rgba.tobytes(),

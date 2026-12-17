@@ -9,14 +9,15 @@ from pathlib import Path
 from typing import Literal
 
 import cv2
+import numpy as np
 import segno
 import vtracer
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import storage
-from app.pipeline.preprocess import PreprocessOptions, preprocess_image
+from app.pipeline.preprocess import PreprocessOptions, QualityMode, preprocess_image
 from app.pipeline.vectorize_stroke import vectorize_centerline
 from app.pipeline.vectorize_vtracer import vectorize_vtracer
 from app.schemas import (
@@ -31,7 +32,7 @@ from app.schemas import (
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="FlashNotes", version="0.1.0")
+app = FastAPI(title="FlashNotes", version="0.2.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -57,6 +58,75 @@ def _detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def _build_sample_note_png() -> bytes:
+    """Generate a realistic photographed notebook page with shadow, ruled lines, and 3-color ink."""
+    w, h = 1100, 820
+    rng = np.random.default_rng(7)
+
+    # Warm cream paper with subtle sensor grain
+    paper = np.full((h, w, 3), (222, 236, 245), dtype=np.float32)
+    grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
+    paper = np.clip(paper + grain, 0, 255)
+
+    # Realistic diagonal cast shadow from phone/hand
+    yy, xx = np.mgrid[0:h, 0:w]
+    diag = (xx / float(w)) * 0.62 + (yy / float(h)) * 0.38
+    shadow = 1.0 - 0.54 * (1.0 / (1.0 + np.exp(-10.0 * (diag - 0.48))))
+    img = np.clip(paper * shadow[:, :, None], 0, 255).astype(np.uint8)
+
+    # Faint notebook ruled lines + red margin line
+    for y in range(86, h - 40, 56):
+        cv2.line(img, (36, y), (w - 36, y), (168, 178, 184), 2, cv2.LINE_AA)
+    cv2.line(img, (118, 36), (118, h - 36), (165, 165, 205), 2, cv2.LINE_AA)
+
+    # Black ink: Title, curves, and math diagram
+    ink_black = (24, 24, 30)
+    cv2.putText(img, "Vector Note #01", (150, 136), cv2.FONT_HERSHEY_SIMPLEX, 1.45, ink_black, 4, cv2.LINE_AA)
+    cv2.line(img, (150, 152), (555, 152), ink_black, 4, cv2.LINE_AA)
+
+    wave = np.array(
+        [[160 + i * 26, int(255 - 32 * np.sin(i * 0.7))] for i in range(15)],
+        dtype=np.int32,
+    )
+    cv2.polylines(img, [wave], False, ink_black, 5, cv2.LINE_AA)
+
+    # Crossing '+' and 'X' shapes to showcase continuous stroke tracing
+    cv2.line(img, (170, 360), (260, 360), ink_black, 5, cv2.LINE_AA)
+    cv2.line(img, (215, 315), (215, 405), ink_black, 5, cv2.LINE_AA)
+    cv2.line(img, (310, 320), (390, 400), ink_black, 5, cv2.LINE_AA)
+    cv2.line(img, (390, 320), (310, 400), ink_black, 5, cv2.LINE_AA)
+
+    # Blue ink: Graph axes + curve + annotations inside shadowed side
+    ink_blue = (198, 76, 28)
+    cv2.arrowedLine(img, (620, 470), (960, 470), ink_blue, 4, cv2.LINE_AA, tipLength=0.04)
+    cv2.arrowedLine(img, (660, 520), (660, 210), ink_blue, 4, cv2.LINE_AA, tipLength=0.05)
+    parabola = np.array(
+        [[670 + t * 14, int(455 - (t * t) * 0.65)] for t in range(19)],
+        dtype=np.int32,
+    )
+    cv2.polylines(img, [parabola], False, ink_blue, 5, cv2.LINE_AA)
+    cv2.putText(img, "y = x^2", (775, 255), cv2.FONT_HERSHEY_SIMPLEX, 1.0, ink_blue, 3, cv2.LINE_AA)
+
+    # Red ink: Highlighted callout box & checkmarks in dark shadow
+    ink_red = (34, 38, 212)
+    cv2.rectangle(img, (165, 475), (515, 655), ink_red, 5, cv2.LINE_AA)
+    cv2.putText(img, "Check Point!", (210, 550), cv2.FONT_HERSHEY_SIMPLEX, 1.15, ink_red, 4, cv2.LINE_AA)
+    cv2.polylines(
+        img,
+        [np.array([[220, 600], [245, 628], [305, 578]], dtype=np.int32)],
+        False,
+        ink_red,
+        5,
+        cv2.LINE_AA,
+    )
+    cv2.circle(img, (810, 645), 62, ink_red, 5, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("Failed to encode sample note")
+    return buf.tobytes()
+
+
 @app.get("/", include_in_schema=False)
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -77,7 +147,7 @@ async def server_info(request: Request) -> ServerInfoResponse:
     port = request.url.port or 8000
     lan_url = f"http://{ip}:{port}"
     qr = segno.make(lan_url)
-    qr_svg = qr.svg_inline(scale=5, border=2, dark="#1a1a2e")
+    qr_svg = qr.svg_inline(scale=5, border=2, dark="#18181b")
     return ServerInfoResponse(
         lan_url=lan_url,
         ip=ip,
@@ -86,14 +156,21 @@ async def server_info(request: Request) -> ServerInfoResponse:
     )
 
 
+@app.get("/api/sample-note")
+async def sample_note() -> Response:
+    png_bytes = _build_sample_note_png()
+    return Response(content=png_bytes, media_type="image/png")
+
+
 @app.post("/api/convert", response_model=ConvertResponse)
 async def convert_note(
     file: UploadFile = File(...),
     engine: Literal["centerline", "vtracer"] = Form("centerline"),
+    quality_mode: QualityMode = Form("high"),
     color_mode: Literal["color", "monochrome"] = Form("color"),
     mono_color: str = Form("#1a1a2e"),
     max_colors: int = Form(5),
-    sensitivity: int = Form(50),
+    sensitivity: int = Form(52),
     shadow_strength: int = Form(65),
     remove_lines: bool = Form(False),
     auto_crop: bool = Form(False),
@@ -101,14 +178,17 @@ async def convert_note(
     thickness_adjust: int = Form(0),
     smoothing: float = Form(1.6),
     stroke_scale: float = Form(1.0),
-    max_dimension: int = Form(1600),
+    max_dimension: int = Form(0),
 ) -> ConvertResponse:
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="画像ファイルが空です。")
 
+    resolved_max_dim = max(400, min(2800, max_dimension)) if max_dimension > 0 else 0
+
     t0 = time.perf_counter()
     options = PreprocessOptions(
+        quality_mode=quality_mode,
         color_mode=color_mode,
         mono_color=mono_color,
         max_colors=max(2, min(8, max_colors)),
@@ -118,7 +198,7 @@ async def convert_note(
         auto_crop=auto_crop,
         min_speckle=max(1, min(100, min_speckle)),
         thickness_adjust=max(-3, min(3, thickness_adjust)),
-        max_dimension=max(400, min(2800, max_dimension)),
+        max_dimension=resolved_max_dim,
     )
 
     try:

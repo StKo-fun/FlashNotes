@@ -1,4 +1,4 @@
-"""FastAPI endpoint tests for conversion, server-info QR, and saved notes CRUD."""
+"""FastAPI endpoint tests for conversion, sample-note, server-info QR, and saved notes CRUD."""
 
 from __future__ import annotations
 
@@ -41,12 +41,38 @@ def test_server_info_returns_qr_svg(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize("engine", ["centerline", "vtracer"])
+def test_sample_note_converts_cleanly(client: TestClient, engine: str) -> None:
+    sample_res = client.get("/api/sample-note")
+    assert sample_res.status_code == 200
+    assert sample_res.headers["content-type"].startswith("image/png")
+
+    res = client.post(
+        "/api/convert",
+        files={"file": ("sample_note.png", sample_res.content, "image/png")},
+        data={
+            "quality_mode": "high",
+            "engine": engine,
+            "color_mode": "color",
+            "remove_lines": "true",
+            "sensitivity": "52",
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["engine"] == engine
+    assert payload["path_count"] >= 6
+    assert len(payload["colors"]) >= 3
+    assert payload["svg"].startswith("<?xml")
+
+
+@pytest.mark.parametrize("engine", ["centerline", "vtracer"])
 def test_convert_endpoint(client: TestClient, engine: str) -> None:
     png_bytes = make_synthetic_note_png(800, 600)
     res = client.post(
         "/api/convert",
         files={"file": ("note.png", png_bytes, "image/png")},
         data={
+            "quality_mode": "high",
             "engine": engine,
             "color_mode": "color",
             "remove_lines": "true",
@@ -71,7 +97,6 @@ def test_notes_crud_lifecycle(client: TestClient) -> None:
         "</svg>"
     )
 
-    # Create
     created_res = client.post(
         "/api/notes",
         json={"title": "数学ノート1", "svg": sample_svg, "width": 800, "height": 600, "paper_style": "grid"},
@@ -82,19 +107,16 @@ def test_notes_crud_lifecycle(client: TestClient) -> None:
     assert note["title"] == "数学ノート1"
     assert note["path_count"] == 1
 
-    # List
     list_res = client.get("/api/notes")
     assert list_res.status_code == 200
     items = list_res.json()
     assert len(items) == 1
     assert items[0]["id"] == note_id
 
-    # Get
     get_res = client.get(f"/api/notes/{note_id}")
     assert get_res.status_code == 200
     assert get_res.json()["svg"] == sample_svg
 
-    # Update
     updated_svg = sample_svg.replace("</g>", '<path d="M20 20 L80 80" stroke="#dc2626" fill="none" stroke-width="4"/></g>')
     upd_res = client.put(
         f"/api/notes/{note_id}",
@@ -104,7 +126,6 @@ def test_notes_crud_lifecycle(client: TestClient) -> None:
     assert upd_res.json()["title"] == "数学ノート1(iPad追記)"
     assert upd_res.json()["path_count"] == 2
 
-    # Delete
     del_res = client.delete(f"/api/notes/{note_id}")
     assert del_res.status_code == 200
     assert client.get(f"/api/notes/{note_id}").status_code == 404

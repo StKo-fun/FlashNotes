@@ -1,8 +1,11 @@
-"""Tests for centerline and VTracer SVG vectorizers and SVG path utilities."""
+"""Tests for centerline (sub-pixel ridge + centripetal Catmull-Rom) and palette-locked VTracer."""
 
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+
+import cv2
+import numpy as np
 
 from app.pipeline.preprocess import PreprocessOptions, preprocess_image
 from app.pipeline.svg_utils import bake_translate_into_path_d, is_near_white
@@ -21,7 +24,13 @@ def test_centerline_vectorizer_produces_editable_strokes() -> None:
     png_bytes = make_synthetic_note_png()
     prep = preprocess_image(
         png_bytes,
-        PreprocessOptions(color_mode="color", max_colors=5, sensitivity=55, remove_lines=True),
+        PreprocessOptions(
+            quality_mode="high",
+            color_mode="color",
+            max_colors=5,
+            sensitivity=55,
+            remove_lines=True,
+        ),
     )
     svg_str, count, colors = vectorize_centerline(prep, smoothing=1.6, stroke_scale=1.0)
 
@@ -39,6 +48,22 @@ def test_centerline_vectorizer_produces_editable_strokes() -> None:
         assert not is_near_white(p.attrib.get("stroke"))
 
 
+def test_centerline_crossing_lines_stay_smooth_and_continuous() -> None:
+    img = np.full((300, 300, 3), 255, dtype=np.uint8)
+    cv2.line(img, (40, 150), (260, 150), (20, 20, 25), 7, cv2.LINE_AA)
+    cv2.line(img, (150, 40), (150, 260), (20, 20, 25), 7, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    prep = preprocess_image(buf.tobytes(), PreprocessOptions(quality_mode="high"))
+    svg_str, count, _ = vectorize_centerline(prep, smoothing=1.4)
+    # Two intersecting straight strokes should trace cleanly into ~2-4 paths (not dozens of fragments)
+    assert 2 <= count <= 5
+    root = ET.fromstring(svg_str)
+    paths = [e for e in root.iter() if e.tag.split("}")[-1] == "path"]
+    assert all(p.attrib.get("d", "").startswith("M") for p in paths)
+
+
 def test_centerline_monochrome_uses_single_color() -> None:
     png_bytes = make_synthetic_note_png()
     prep = preprocess_image(
@@ -53,16 +78,25 @@ def test_centerline_monochrome_uses_single_color() -> None:
     assert all(p.attrib["stroke"] == "#1d3557" for p in paths)
 
 
-def test_vtracer_vectorizer_produces_clean_transparent_svg() -> None:
+def test_vtracer_palette_locked_produces_clean_transparent_svg() -> None:
     png_bytes = make_synthetic_note_png()
     prep = preprocess_image(
         png_bytes,
-        PreprocessOptions(color_mode="color", max_colors=5, sensitivity=55, remove_lines=True),
+        PreprocessOptions(
+            quality_mode="high",
+            color_mode="color",
+            max_colors=5,
+            sensitivity=55,
+            remove_lines=True,
+        ),
     )
     svg_str, count, colors = vectorize_vtracer(prep, color_mode="color", max_colors=5)
 
     assert count >= 3
     assert len(colors) >= 2
+    expected_palette = {hex_col.lower() for hex_col, _ in prep.color_layers}
+    assert set(colors).issubset(expected_palette)
+
     root = ET.fromstring(svg_str)
     assert root.attrib["viewBox"] == f"0 0 {prep.width} {prep.height}"
 

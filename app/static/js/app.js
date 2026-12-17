@@ -5,13 +5,15 @@ const state = {
   currentFile: null,
   originalDataUrl: null,
   cleanedDataUrl: null,
-  activeView: "svg", // svg | cleaned | original
+  activeView: "svg", // svg | split | cleaned
   currentNoteId: null,
+  qualityMode: "high",
   engine: "centerline",
   colorMode: "color",
   paperStyle: "white",
   convertController: null,
   reconvertTimer: null,
+  heroDismissed: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -22,6 +24,18 @@ function showToast(msg, durationMs = 2600) {
   toast.classList.remove("hidden");
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => toast.classList.add("hidden"), durationMs);
+}
+
+function updateEmptyHeroVisibility() {
+  const hide = state.heroDismissed || editor.hasContent() || Boolean(state.currentFile);
+  $("empty-hero").classList.toggle("hidden", hide);
+}
+
+function updatePenDockIndicator() {
+  const dot = $("dock-pen-dot");
+  if (dot) {
+    dot.style.background = editor.penStyle.color;
+  }
 }
 
 const editor = new VectorEditor({
@@ -37,9 +51,28 @@ const editor = new VectorEditor({
     $("btn-zoom-reset").textContent = `${Math.round(zoom * 100)}%`;
   },
   onContentChange: () => {
-    $("empty-hint").classList.toggle("hidden", editor.hasContent());
+    updateEmptyHeroVisibility();
   },
 });
+
+/* ---------------- Theme (Dark / Light Studio) ---------------- */
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem("flashnotes_theme", theme);
+  const isDark = theme === "dark";
+  $("ico-sun").classList.toggle("hidden", !isDark);
+  $("ico-moon").classList.toggle("hidden", isDark);
+}
+
+function initTheme() {
+  const saved = localStorage.getItem("flashnotes_theme") || "dark";
+  applyTheme(saved === "light" ? "light" : "dark");
+  $("btn-theme-toggle").addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(current === "dark" ? "light" : "dark");
+  });
+}
 
 /* ---------------- Panel Toggles (iPad & Desktop) ---------------- */
 
@@ -62,7 +95,7 @@ function setupResponsivePanels() {
   });
 }
 
-/* ---------------- View Switching & Paper Style ---------------- */
+/* ---------------- View Switching, Split Curtain & Paper ---------------- */
 
 function setView(view) {
   state.activeView = view;
@@ -70,33 +103,77 @@ function setView(view) {
     btn.classList.toggle("active", btn.dataset.view === view);
   });
 
+  const splitView = $("split-compare-view");
   const compareView = $("image-compare-view");
-  const compareImg = $("compare-img");
+
   if (view === "svg") {
+    splitView.classList.add("hidden");
     compareView.classList.add("hidden");
     return;
   }
-  const src = view === "cleaned" ? state.cleanedDataUrl : state.originalDataUrl;
-  if (!src) {
+
+  if (view === "split") {
+    if (!state.originalDataUrl || !state.cleanedDataUrl) {
+      showToast("先にノート画像を読み込んで変換してください");
+      setView("svg");
+      return;
+    }
+    $("split-img-before").src = state.originalDataUrl;
+    $("split-img-after").src = state.cleanedDataUrl;
+    compareView.classList.add("hidden");
+    splitView.classList.remove("hidden");
+    return;
+  }
+
+  if (!state.cleanedDataUrl) {
     showToast("先にノート画像を読み込んで変換してください");
     setView("svg");
     return;
   }
-  compareImg.src = src;
+  $("compare-img").src = state.cleanedDataUrl;
+  splitView.classList.add("hidden");
   compareView.classList.remove("hidden");
+}
+
+function setupSplitComparisonDrag() {
+  const splitView = $("split-compare-view");
+  const frame = splitView.querySelector(".split-frame");
+  let dragging = false;
+
+  const updateFromClientX = (clientX) => {
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.max(2, Math.min(98, ((clientX - rect.left) / rect.width) * 100));
+    splitView.style.setProperty("--split", `${pct.toFixed(2)}%`);
+  };
+
+  splitView.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    updateFromClientX(e.clientX);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (dragging) updateFromClientX(e.clientX);
+  });
+  window.addEventListener("pointerup", () => {
+    dragging = false;
+  });
+  window.addEventListener("pointercancel", () => {
+    dragging = false;
+  });
 }
 
 function setPaperStyle(style) {
   state.paperStyle = style;
-  const sheet = $("paper-sheet");
-  sheet.className = `paper-sheet paper-${style}`;
+  $("paper-sheet").className = `paper-sheet paper-${style}`;
   $("paper-style-select").value = style;
 }
 
-/* ---------------- Image Upload & /api/convert ---------------- */
+/* ---------------- Image Upload, Sample & /api/convert ---------------- */
 
 async function handleFileSelected(file) {
   if (!file) return;
+  state.heroDismissed = true;
+  updateEmptyHeroVisibility();
 
   if (file.name.toLowerCase().endsWith(".svg") || file.type === "image/svg+xml") {
     const text = await file.text();
@@ -126,10 +203,27 @@ async function handleFileSelected(file) {
   reader.onload = () => {
     state.originalDataUrl = String(reader.result);
     $("source-thumb").src = state.originalDataUrl;
+    if (state.activeView === "split") {
+      $("split-img-before").src = state.originalDataUrl;
+    }
   };
   reader.readAsDataURL(file);
 
   await runConversion();
+}
+
+async function loadSampleNote() {
+  $("loading-overlay").classList.remove("hidden");
+  try {
+    const res = await fetch("/api/sample-note");
+    if (!res.ok) throw new Error("サンプルノートの取得に失敗しました");
+    const blob = await res.blob();
+    const file = new File([blob], "sample_note.png", { type: "image/png" });
+    await handleFileSelected(file);
+  } catch (err) {
+    $("loading-overlay").classList.add("hidden");
+    showToast(err.message || "サンプル読み込みエラー");
+  }
 }
 
 async function runConversion() {
@@ -143,6 +237,7 @@ async function runConversion() {
   $("loading-overlay").classList.remove("hidden");
   const formData = new FormData();
   formData.append("file", state.currentFile);
+  formData.append("quality_mode", state.qualityMode);
   formData.append("engine", state.engine);
   formData.append("color_mode", state.colorMode);
   formData.append("mono_color", $("opt-mono-color").value);
@@ -155,7 +250,7 @@ async function runConversion() {
   formData.append("thickness_adjust", $("opt-thickness").value);
   formData.append("smoothing", $("opt-smoothing").value);
   formData.append("stroke_scale", $("opt-stroke-scale").value);
-  formData.append("max_dimension", "1600");
+  formData.append("max_dimension", "0");
 
   try {
     const res = await fetch("/api/convert", {
@@ -169,7 +264,7 @@ async function runConversion() {
     }
     const data = await res.json();
     state.cleanedDataUrl = data.preview_cleaned_data_url;
-    $("convert-stats").textContent = `${data.path_count}パス・${data.processing_ms}ms`;
+    $("convert-stats").textContent = `${data.path_count} paths · ${data.processing_ms}ms`;
 
     const parsed = parseImportedSvg(data.svg);
     editor.loadInkContent({
@@ -179,8 +274,14 @@ async function runConversion() {
       engine: data.engine,
     });
     renderDetectedColors(data.colors || []);
-    setView("svg");
-    showToast(`変換完了 (${data.path_count} パス)`);
+    if (state.activeView === "split") {
+      $("split-img-after").src = state.cleanedDataUrl;
+    } else if (state.activeView === "cleaned") {
+      $("compare-img").src = state.cleanedDataUrl;
+    } else {
+      setView("svg");
+    }
+    showToast(`変換完了 (${data.path_count} パス / ${data.processing_ms}ms)`);
   } catch (err) {
     if (err.name === "AbortError") return;
     showToast(err.message || "変換に失敗しました", 3500);
@@ -265,6 +366,7 @@ function updateInspector(selected) {
     $("insp-opacity").value = String(Math.round(editor.penStyle.opacity * 100));
     $("val-insp-opacity").textContent = `${Math.round(editor.penStyle.opacity * 100)}%`;
   }
+  updatePenDockIndicator();
 }
 
 /* ---------------- Saved Notes (PC <-> iPad Sync) ---------------- */
@@ -295,9 +397,9 @@ async function refreshNotesList() {
       card.innerHTML = `
         <div class="note-card-top">
           <span class="note-card-title">${escapeHtml(note.title)}</span>
-          <span class="note-card-meta">${note.path_count}パス</span>
+          <span class="note-card-meta">${note.path_count} paths</span>
         </div>
-        <div class="note-card-meta">${note.width}×${note.height} ・ 更新 ${dateStr}</div>
+        <div class="note-card-meta">${note.width}×${note.height} · 更新 ${dateStr}</div>
         <div class="note-card-actions">
           <button type="button" class="btn btn-primary btn-mini open-note-btn">開く</button>
           <button type="button" class="btn btn-danger btn-mini del-note-btn">削除</button>
@@ -355,6 +457,7 @@ async function loadNoteFromServer(noteId) {
   const note = await res.json();
   const parsed = parseImportedSvg(note.svg);
   state.currentNoteId = note.id;
+  state.heroDismissed = true;
   $("note-title-input").value = note.title;
   setPaperStyle(note.paper_style || "white");
   editor.loadInkContent({
@@ -403,7 +506,10 @@ async function openQrModal() {
 /* ---------------- Wire All Event Listeners ---------------- */
 
 function bindUI() {
+  initTheme();
   setupResponsivePanels();
+  setupSplitComparisonDrag();
+  updatePenDockIndicator();
 
   // File input & Dropzone
   $("file-input").addEventListener("change", (e) => {
@@ -426,7 +532,27 @@ function bindUI() {
     if (file) handleFileSelected(file);
   });
 
-  // Engine & Color Mode segmented buttons
+  // Hero Onboarding Card buttons
+  $("btn-hero-upload").addEventListener("click", () => $("file-input").click());
+  $("btn-hero-sample").addEventListener("click", loadSampleNote);
+  $("btn-hero-blank").addEventListener("click", () => {
+    state.heroDismissed = true;
+    updateEmptyHeroVisibility();
+    editor.setTool("pen");
+    updateToolButtons("pen");
+    showToast("ペンモードに切り替えました");
+  });
+
+  // Quality mode, Engine & Color Mode segmented buttons
+  document.querySelectorAll("#quality-mode-group .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#quality-mode-group .seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.qualityMode = btn.dataset.quality;
+      scheduleAutoReconvert();
+    });
+  });
+
   document.querySelectorAll("#engine-group .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("#engine-group .seg-btn").forEach((b) => b.classList.remove("active"));
@@ -542,10 +668,12 @@ function bindUI() {
       const col = sw.dataset.color;
       $("insp-color-picker").value = col;
       editor.setSelectedColor(col);
+      updatePenDockIndicator();
     });
   });
   $("insp-color-picker").addEventListener("input", (e) => {
     editor.setSelectedColor(e.target.value);
+    updatePenDockIndicator();
   });
 
   $("insp-opacity").addEventListener("input", (e) => {
@@ -623,6 +751,7 @@ function bindUI() {
   });
 
   refreshNotesList();
+  updateEmptyHeroVisibility();
 }
 
 bindUI();

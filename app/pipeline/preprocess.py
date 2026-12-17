@@ -1,4 +1,4 @@
-"""OpenCV preprocessing pipeline for removing shadows, paper backgrounds, and ruled lines."""
+"""OpenCV + Sauvola preprocessing pipeline for shadow/background removal and crisp ink extraction."""
 
 from __future__ import annotations
 
@@ -9,12 +9,22 @@ from typing import Literal
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
+from skimage.filters import threshold_sauvola
+
+QualityMode = Literal["high", "balanced", "pencil"]
+
+_QUALITY_MAX_DIM: dict[str, int] = {
+    "high": 2200,
+    "pencil": 2000,
+    "balanced": 1600,
+}
 
 
 @dataclass(slots=True)
 class PreprocessOptions:
     """Configuration options for note image preprocessing."""
 
+    quality_mode: QualityMode = "high"
     color_mode: Literal["color", "monochrome"] = "color"
     mono_color: str = "#1a1a2e"
     max_colors: int = 5
@@ -24,7 +34,7 @@ class PreprocessOptions:
     auto_crop: bool = False
     min_speckle: int = 6
     thickness_adjust: int = 0  # -3..+3
-    max_dimension: int = 1800
+    max_dimension: int = 0  # 0 = auto from quality_mode
 
 
 @dataclass(slots=True)
@@ -38,6 +48,12 @@ class PreprocessResult:
     cleaned_bgr: np.ndarray
     cleaned_rgba: np.ndarray
     color_layers: list[tuple[str, np.ndarray]]  # [(hex_color, uint8 0/255 mask), ...]
+
+
+def _resolve_max_dimension(options: PreprocessOptions) -> int:
+    if options.max_dimension > 0:
+        return options.max_dimension
+    return _QUALITY_MAX_DIM.get(options.quality_mode, 2200)
 
 
 def _bgr_to_hex(bgr_color: np.ndarray | tuple[int, int, int]) -> str:
@@ -60,7 +76,7 @@ def _hex_to_bgr(hex_color: str) -> tuple[int, int, int]:
         return (46, 26, 26)
 
 
-def load_image_from_bytes(data: bytes, max_dimension: int = 1800) -> np.ndarray:
+def load_image_from_bytes(data: bytes, max_dimension: int = 2200) -> np.ndarray:
     """Decode uploaded image bytes, apply EXIF orientation, and cap dimensions."""
     with Image.open(io.BytesIO(data)) as pil_img:
         pil_img = ImageOps.exif_transpose(pil_img)
@@ -142,7 +158,7 @@ def auto_crop_page(bgr: np.ndarray) -> np.ndarray:
 
 
 def remove_shadow_and_background(bgr: np.ndarray, shadow_strength: int = 65) -> np.ndarray:
-    """Estimate smooth paper illumination at 1/4 scale and divide out shadows & paper tint."""
+    """Multi-scale illumination estimation at 1/4 scale with white-point normalization."""
     strength = int(np.clip(shadow_strength, 0, 100))
     if strength == 0:
         return bgr.copy()
@@ -152,42 +168,63 @@ def remove_shadow_and_background(bgr: np.ndarray, shadow_strength: int = 65) -> 
     small_h = max(16, h // 4)
     small = cv2.resize(bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
-    # Map strength 1..100 to odd kernel size 7..35 at 1/4 scale
-    k = int(round(7 + (strength / 100.0) * 28))
-    k = max(5, min(k, min(small_w, small_h) | 1))
-    if k % 2 == 0:
-        k += 1
+    # Broad illumination kernel (11..37) + local steeper-shadow kernel
+    k_broad = int(round(11 + (strength / 100.0) * 26))
+    k_broad = max(7, min(k_broad, min(small_w, small_h) | 1))
+    if k_broad % 2 == 0:
+        k_broad += 1
 
-    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    median_k = max(5, (k // 2) | 1)
-    blur_k = max(5, (k // 2) | 1)
+    k_local = max(7, (k_broad // 2) | 1)
+    broad_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_broad, k_broad))
+    local_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_local, k_local))
+    median_k = max(5, (k_broad // 2) | 1)
+    blur_broad_k = max(5, (k_broad // 2) | 1)
+    blur_local_k = max(5, (k_local // 2) | 1)
 
     bg_channels: list[np.ndarray] = []
     for ch in cv2.split(small):
-        # Morphological closing removes dark ink while preserving true sloped shadow illumination
-        closed = cv2.morphologyEx(
-            ch,
-            cv2.MORPH_CLOSE,
-            dilate_kernel,
-            borderType=cv2.BORDER_REPLICATE,
+        closed_broad = cv2.morphologyEx(
+            ch, cv2.MORPH_CLOSE, broad_kernel, borderType=cv2.BORDER_REPLICATE
         )
-        smoothed = cv2.medianBlur(closed, median_k)
-        smoothed = cv2.GaussianBlur(smoothed, (blur_k, blur_k), 0, borderType=cv2.BORDER_REPLICATE)
-        bg_full = cv2.resize(smoothed, (w, h), interpolation=cv2.INTER_LINEAR)
+        bg_broad = cv2.medianBlur(closed_broad, median_k)
+        bg_broad = cv2.GaussianBlur(
+            bg_broad, (blur_broad_k, blur_broad_k), 0, borderType=cv2.BORDER_REPLICATE
+        )
+
+        closed_local = cv2.morphologyEx(
+            ch, cv2.MORPH_CLOSE, local_kernel, borderType=cv2.BORDER_REPLICATE
+        )
+        bg_local = cv2.GaussianBlur(
+            closed_local, (blur_local_k, blur_local_k), 0, borderType=cv2.BORDER_REPLICATE
+        )
+
+        blended_small = (
+            0.65 * bg_broad.astype(np.float32) + 0.35 * bg_local.astype(np.float32)
+        ).astype(np.uint8)
+        bg_full = cv2.resize(blended_small, (w, h), interpolation=cv2.INTER_LINEAR)
         bg_channels.append(bg_full)
 
     bg = cv2.merge(bg_channels).astype(np.float32)
-    normalized = np.clip((bgr.astype(np.float32) / np.maximum(bg, 1.0)) * 255.0, 0, 255)
-    return normalized.astype(np.uint8)
+    divided = (bgr.astype(np.float32) / np.maximum(bg, 1.0)) * 255.0
+
+    # Gentle white-point stretch so residual paper gray lifts cleanly to #ffffff
+    gray_est = 0.114 * divided[:, :, 0] + 0.587 * divided[:, :, 1] + 0.299 * divided[:, :, 2]
+    p96 = float(np.percentile(gray_est, 96))
+    if 215.0 <= p96 < 254.0:
+        divided *= 255.0 / p96
+
+    return np.clip(divided, 0, 255).astype(np.uint8)
 
 
 def suppress_ruled_lines(normalized_bgr: np.ndarray) -> np.ndarray:
-    """Remove faint horizontal/vertical notebook ruled or grid lines while keeping dark ink."""
+    """Remove low-chroma ruled/grid lines while protecting handwritten ink crossings."""
     h, w = normalized_bgr.shape[:2]
     gray = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2GRAY)
+    lab = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-    # Faint-to-medium line candidates (exclude pure white paper and deep dark ink)
-    faint_mask = ((gray > 105) & (gray < 246)).astype(np.uint8) * 255
+    # Low-chroma faint-to-medium line candidates so bright colored pens are not erased
+    faint_mask = ((gray > 105) & (gray < 246) & (chroma < 32.0)).astype(np.uint8) * 255
 
     horiz_len = max(32, w // 12)
     vert_len = max(32, h // 12)
@@ -196,13 +233,27 @@ def suppress_ruled_lines(normalized_bgr: np.ndarray) -> np.ndarray:
 
     horiz_lines = cv2.morphologyEx(faint_mask, cv2.MORPH_OPEN, horiz_kernel)
     vert_lines = cv2.morphologyEx(faint_mask, cv2.MORPH_OPEN, vert_kernel)
-    line_mask = cv2.bitwise_or(horiz_lines, vert_lines)
 
-    # Slightly expand line mask vertically/horizontally to clean anti-aliased line edges,
-    # while protecting strong dark ink pixels so handwritten crossings stay intact.
-    line_mask = cv2.dilate(line_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
-    strong_ink = gray <= 110
-    erase_mask = (line_mask > 0) & (~strong_ink)
+    # Expand slightly to clean anti-aliased edges
+    horiz_band = cv2.dilate(
+        horiz_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1
+    )
+    vert_band = cv2.dilate(
+        vert_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1
+    )
+
+    strong_ink = (gray <= 115).astype(np.uint8) * 255
+    # Protect crossings where dark ink runs vertically across a horizontal line (or vice versa)
+    vert_ink_bridge = cv2.dilate(
+        strong_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 5)), iterations=1
+    )
+    horiz_ink_bridge = cv2.dilate(
+        strong_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)), iterations=1
+    )
+
+    erase_horiz = (horiz_band > 0) & (vert_ink_bridge == 0)
+    erase_vert = (vert_band > 0) & (horiz_ink_bridge == 0)
+    erase_mask = (erase_horiz | erase_vert) & (strong_ink == 0)
 
     out = normalized_bgr.copy()
     out[erase_mask] = (255, 255, 255)
@@ -219,8 +270,7 @@ def _filter_small_speckles(mask: np.ndarray, min_speckle: int) -> np.ndarray:
     areas = stats[:, cv2.CC_STAT_AREA]
     keep = np.zeros(num_labels, dtype=bool)
     keep[1:] = areas[1:] >= min_speckle
-    filtered = np.where(keep[labels], np.uint8(255), np.uint8(0))
-    return filtered
+    return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
 
 def _apply_thickness_adjust(mask: np.ndarray, thickness_adjust: int) -> np.ndarray:
@@ -228,11 +278,43 @@ def _apply_thickness_adjust(mask: np.ndarray, thickness_adjust: int) -> np.ndarr
     adj = int(np.clip(thickness_adjust, -3, 3))
     if adj == 0:
         return mask
-    k = 1 + 2 * abs(adj)  # 3, 5, or 7
+    k = 1 + 2 * abs(adj)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     if adj > 0:
         return cv2.dilate(mask, kernel, iterations=1)
     return cv2.erode(mask, kernel, iterations=1)
+
+
+def _smooth_binary_contours(mask: np.ndarray) -> np.ndarray:
+    """Lightly anti-staircase binary mask edges while preserving small dots intact."""
+    if not np.any(mask):
+        return mask
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    small_dots = np.zeros_like(mask)
+    if num_labels > 1:
+        areas = stats[:, cv2.CC_STAT_AREA]
+        is_dot = np.zeros(num_labels, dtype=bool)
+        is_dot[1:] = areas[1:] <= 25
+        small_dots = np.where(is_dot[labels], np.uint8(255), np.uint8(0))
+
+    blurred = cv2.GaussianBlur(mask, (3, 3), 0.7)
+    smoothed = np.where(blurred >= 127, np.uint8(255), np.uint8(0))
+    return cv2.bitwise_or(smoothed, small_dots)
+
+
+def _hysteresis_reconstruct(strong_mask: np.ndarray, weak_mask: np.ndarray) -> np.ndarray:
+    """Keep weak ink components that connect to at least one strong ink seed pixel."""
+    if not np.any(strong_mask):
+        return np.zeros_like(weak_mask)
+    combined = cv2.bitwise_or(strong_mask, weak_mask)
+    num_labels, labels = cv2.connectedComponents(combined, connectivity=8)
+    if num_labels <= 1:
+        return strong_mask.copy()
+    valid_labels = np.unique(labels[strong_mask > 0])
+    keep = np.zeros(num_labels, dtype=bool)
+    keep[valid_labels] = True
+    keep[0] = False
+    return np.where(keep[labels], np.uint8(255), np.uint8(0))
 
 
 def _cluster_ink_colors(
@@ -240,7 +322,7 @@ def _cluster_ink_colors(
     ink_mask: np.ndarray,
     options: PreprocessOptions,
 ) -> tuple[list[tuple[str, np.ndarray]], np.ndarray]:
-    """Cluster ink pixels into clean color layers and build vibrancy-enhanced ink RGB."""
+    """Separate neutral vs chromatic ink into crisp, fringe-free color layers."""
     ys, xs = np.where(ink_mask > 0)
     if len(ys) == 0:
         return [], np.full_like(normalized_bgr, 255)
@@ -252,116 +334,152 @@ def _cluster_ink_colors(
         enhanced[ink_mask > 0] = bgr_val
         return [(hex_col, ink_mask.copy())], enhanced
 
-    # Color mode: cluster ink pixels in CIE LAB space
     lab_img = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB)
     ink_bgr = normalized_bgr[ys, xs].astype(np.float32)
     ink_lab = lab_img[ys, xs].astype(np.float32)
+    ink_chroma = np.hypot(ink_lab[:, 1] - 128.0, ink_lab[:, 2] - 128.0)
 
-    # Sample up to 35,000 pixels for fast k-means fitting, then assign all ink pixels
     n_pixels = len(ys)
-    k_target = int(np.clip(options.max_colors, 2, 8))
-    if n_pixels <= k_target:
-        mean_bgr = np.mean(ink_bgr, axis=0)
-        hex_col = _bgr_to_hex(mean_bgr)
-        enhanced = np.full_like(normalized_bgr, 255)
-        enhanced[ys, xs] = np.clip(mean_bgr, 0, 255).astype(np.uint8)
-        return [(hex_col, ink_mask.copy())], enhanced
-
-    if n_pixels > 35000:
-        rng = np.random.default_rng(42)
-        sample_idx = rng.choice(n_pixels, size=35000, replace=False)
-        sample_lab = ink_lab[sample_idx]
-    else:
-        sample_lab = ink_lab
-
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
-    _, _, centers_lab = cv2.kmeans(
-        sample_lab,
-        k_target,
-        None,
-        criteria,
-        attempts=3,
-        flags=cv2.KMEANS_PP_CENTERS,
-    )
-
-    # Assign all ink pixels to nearest LAB center
-    dists = np.linalg.norm(ink_lab[:, None, :] - centers_lab[None, :, :], axis=2)
-    labels = np.argmin(dists, axis=1)
-
-    # Greedily merge clusters closer than LAB threshold 22 so black/gray ink stays unified
-    active = list(range(k_target))
-    merged = True
-    while merged and len(active) > 1:
-        merged = False
-        best_pair: tuple[int, int] | None = None
-        best_dist = 22.0
-        for i_idx in range(len(active)):
-            for j_idx in range(i_idx + 1, len(active)):
-                ci, cj = active[i_idx], active[j_idx]
-                d = float(np.linalg.norm(centers_lab[ci] - centers_lab[cj]))
-                if d < best_dist:
-                    best_dist = d
-                    best_pair = (ci, cj)
-        if best_pair is not None:
-            ci, cj = best_pair
-            mask_i = labels == ci
-            mask_j = labels == cj
-            cnt_i = int(np.sum(mask_i))
-            cnt_j = int(np.sum(mask_j))
-            if cnt_i + cnt_j > 0:
-                centers_lab[ci] = (centers_lab[ci] * cnt_i + centers_lab[cj] * cnt_j) / float(
-                    cnt_i + cnt_j
-                )
-            labels[mask_j] = ci
-            active.remove(cj)
-            merged = True
-
-    # Discard tiny clusters (< 0.3% of ink pixels) by reassigning to nearest surviving cluster
-    min_cluster_pixels = max(12, int(n_pixels * 0.003))
-    counts = {cid: int(np.sum(labels == cid)) for cid in active}
-    surviving = [cid for cid in active if counts[cid] >= min_cluster_pixels]
-    if not surviving:
-        surviving = [max(active, key=lambda c: counts[c])]
-
-    if len(surviving) < len(active):
-        surv_centers = np.array([centers_lab[c] for c in surviving], dtype=np.float32)
-        dropped = set(active) - set(surviving)
-        dropped_mask = np.isin(labels, list(dropped))
-        if np.any(dropped_mask):
-            re_dists = np.linalg.norm(
-                ink_lab[dropped_mask][:, None, :] - surv_centers[None, :, :], axis=2
-            )
-            nearest_idx = np.argmin(re_dists, axis=1)
-            labels[dropped_mask] = np.array([surviving[idx] for idx in nearest_idx])
-
-    # Build representative color & binary mask for each surviving cluster
     h, w = ink_mask.shape
-    layers_with_meta: list[tuple[float, int, str, np.ndarray]] = []
     enhanced = np.full_like(normalized_bgr, 255)
+    layers_with_meta: list[tuple[float, int, str, np.ndarray]] = []
 
-    for cid in surviving:
-        px_sel = labels == cid
-        cnt = int(np.sum(px_sel))
-        if cnt == 0:
-            continue
+    neutral_sel = ink_chroma < 14.0
+    chroma_sel = ~neutral_sel
+    n_neutral = int(np.sum(neutral_sel))
+    n_chroma = int(np.sum(chroma_sel))
 
-        # Take the deeper-colored 40th percentile in L to avoid anti-aliased edge washout
-        cluster_bgr = ink_bgr[px_sel]
-        cluster_l = ink_lab[px_sel, 0]
-        l_cutoff = float(np.percentile(cluster_l, 45))
-        core_bgr = cluster_bgr[cluster_l <= l_cutoff]
-        rep_bgr = np.median(core_bgr if len(core_bgr) > 0 else cluster_bgr, axis=0)
-        rep_bgr_u8 = np.clip(rep_bgr, 0, 255).astype(np.uint8)
-        hex_col = _bgr_to_hex(rep_bgr_u8)
+    has_neutral = n_neutral >= max(10, int(n_pixels * 0.004))
+    max_total_colors = int(np.clip(options.max_colors, 2, 8))
 
-        layer_mask = np.zeros((h, w), dtype=np.uint8)
-        layer_mask[ys[px_sel], xs[px_sel]] = 255
-        enhanced[ys[px_sel], xs[px_sel]] = rep_bgr_u8
+    # Build neutral (black/graphite) ink layer using darker 50% core to avoid edge washout
+    if has_neutral:
+        neut_bgr = ink_bgr[neutral_sel]
+        neut_l = ink_lab[neutral_sel, 0]
+        l_cut = float(np.percentile(neut_l, 50))
+        core = neut_bgr[neut_l <= l_cut]
+        rep_neut = np.clip(np.median(core if len(core) > 0 else neut_bgr, axis=0), 0, 255).astype(
+            np.uint8
+        )
+        neut_hex = _bgr_to_hex(rep_neut)
+        neut_mask = np.zeros((h, w), dtype=np.uint8)
+        neut_mask[ys[neutral_sel], xs[neutral_sel]] = 255
+        enhanced[ys[neutral_sel], xs[neutral_sel]] = rep_neut
+        layers_with_meta.append((float(np.mean(neut_l)), -n_neutral, neut_hex, neut_mask))
+    elif n_neutral > 0 and n_chroma == 0:
+        # Edge case: very few pixels total and all neutral
+        rep_neut = np.clip(np.median(ink_bgr, axis=0), 0, 255).astype(np.uint8)
+        neut_hex = _bgr_to_hex(rep_neut)
+        enhanced[ys, xs] = rep_neut
+        return [(neut_hex, ink_mask.copy())], enhanced
 
-        mean_l = float(np.mean(cluster_l))
-        layers_with_meta.append((mean_l, -cnt, hex_col, layer_mask))
+    # Cluster chromatic pixels in chroma-weighted LAB space
+    if n_chroma > 0:
+        chroma_indices = np.arange(n_pixels) if not has_neutral else np.where(chroma_sel)[0]
+        c_bgr = ink_bgr[chroma_indices]
+        c_lab = ink_lab[chroma_indices]
+        # Weight a, b higher than L so red/blue/green stay distinct regardless of shading
+        c_feat = np.column_stack([c_lab[:, 0] * 0.6, c_lab[:, 1] * 1.35, c_lab[:, 2] * 1.35]).astype(
+            np.float32
+        )
 
-    # Sort darkest/largest layers first
+        k_chroma_max = max(1, max_total_colors - (1 if has_neutral else 0))
+        k_target = min(k_chroma_max, len(chroma_indices))
+
+        if k_target <= 1 or len(chroma_indices) < 12:
+            labels = np.zeros(len(chroma_indices), dtype=np.int32)
+            active = [0]
+            centers_lab = np.array([np.median(c_lab, axis=0)], dtype=np.float32)
+        else:
+            if len(c_feat) > 35000:
+                rng = np.random.default_rng(42)
+                sample_idx = rng.choice(len(c_feat), size=35000, replace=False)
+                sample_feat = c_feat[sample_idx]
+            else:
+                sample_feat = c_feat
+
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.5)
+            _, _, centers_feat = cv2.kmeans(
+                sample_feat, k_target, None, criteria, attempts=3, flags=cv2.KMEANS_PP_CENTERS
+            )
+            dists = np.linalg.norm(c_feat[:, None, :] - centers_feat[None, :, :], axis=2)
+            labels = np.argmin(dists, axis=1)
+
+            # Compute unweighted LAB centers for interpretable merging
+            centers_lab = np.zeros((k_target, 3), dtype=np.float32)
+            for cid in range(k_target):
+                m = labels == cid
+                if np.any(m):
+                    centers_lab[cid] = np.mean(c_lab[m], axis=0)
+
+            active = [cid for cid in range(k_target) if np.any(labels == cid)]
+            merged = True
+            while merged and len(active) > 1:
+                merged = False
+                best_pair: tuple[int, int] | None = None
+                best_dist = 24.0
+                for i_idx in range(len(active)):
+                    for j_idx in range(i_idx + 1, len(active)):
+                        ci, cj = active[i_idx], active[j_idx]
+                        d = float(np.linalg.norm(centers_lab[ci] - centers_lab[cj]))
+                        if d < best_dist:
+                            best_dist = d
+                            best_pair = (ci, cj)
+                if best_pair is not None:
+                    ci, cj = best_pair
+                    mi = labels == ci
+                    mj = labels == cj
+                    cnt_i, cnt_j = int(np.sum(mi)), int(np.sum(mj))
+                    if cnt_i + cnt_j > 0:
+                        centers_lab[ci] = (
+                            centers_lab[ci] * cnt_i + centers_lab[cj] * cnt_j
+                        ) / float(cnt_i + cnt_j)
+                    labels[mj] = ci
+                    active.remove(cj)
+                    merged = True
+
+        # Discard tiny noise color clusters (< 0.4% of total ink pixels)
+        min_cluster_px = max(12, int(n_pixels * 0.004))
+        counts = {cid: int(np.sum(labels == cid)) for cid in active}
+        surviving = [cid for cid in active if counts[cid] >= min_cluster_px]
+        if not surviving:
+            surviving = [max(active, key=lambda c: counts[c])]
+
+        if len(surviving) < len(active):
+            surv_centers = np.array([centers_lab[c] for c in surviving], dtype=np.float32)
+            dropped = set(active) - set(surviving)
+            dropped_mask = np.isin(labels, list(dropped))
+            if np.any(dropped_mask):
+                re_dists = np.linalg.norm(
+                    c_lab[dropped_mask][:, None, :] - surv_centers[None, :, :], axis=2
+                )
+                nearest_idx = np.argmin(re_dists, axis=1)
+                labels[dropped_mask] = np.array([surviving[idx] for idx in nearest_idx])
+
+        for cid in surviving:
+            px_sel = labels == cid
+            cnt = int(np.sum(px_sel))
+            if cnt == 0:
+                continue
+
+            cluster_bgr = c_bgr[px_sel]
+            cluster_l = c_lab[px_sel, 0]
+            cluster_ch = np.hypot(c_lab[px_sel, 1] - 128.0, c_lab[px_sel, 2] - 128.0)
+            # Pick vibrant core pixels (top 50% chroma, lower L) so colors stay vivid
+            ch_cut = float(np.percentile(cluster_ch, 50))
+            core_bgr = cluster_bgr[cluster_ch >= ch_cut]
+            rep_bgr = np.clip(
+                np.median(core_bgr if len(core_bgr) > 0 else cluster_bgr, axis=0), 0, 255
+            ).astype(np.uint8)
+            hex_col = _bgr_to_hex(rep_bgr)
+
+            orig_idx = chroma_indices[px_sel]
+            layer_mask = np.zeros((h, w), dtype=np.uint8)
+            layer_mask[ys[orig_idx], xs[orig_idx]] = 255
+            enhanced[ys[orig_idx], xs[orig_idx]] = rep_bgr
+
+            layers_with_meta.append((float(np.mean(cluster_l)), -cnt, hex_col, layer_mask))
+
     layers_with_meta.sort(key=lambda item: (item[0], item[1]))
     color_layers = [(hex_col, mask) for _, _, hex_col, mask in layers_with_meta]
     return color_layers, enhanced
@@ -371,26 +489,86 @@ def extract_ink_mask_and_colors(
     normalized_bgr: np.ndarray,
     options: PreprocessOptions,
 ) -> PreprocessResult:
-    """Extract clean ink mask, suppress noise, and separate into editable color layers."""
+    """Extract clean ink mask using Sauvola + LAB chroma + hysteresis reconstruction."""
     h, w = normalized_bgr.shape[:2]
     lab = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     l_ch, a_ch, b_ch = cv2.split(lab)
 
     darkness = 255.0 - l_ch
     chroma = np.hypot(a_ch - 128.0, b_ch - 128.0)
-    ink_signal = np.clip(darkness + 0.9 * chroma, 0, 255).astype(np.uint8)
+    ink_signal = darkness + 0.9 * chroma
 
-    # Sensitivity 0..100 maps inversely to threshold 85..14 (50 -> ~49.5)
-    sens = float(np.clip(options.sensitivity, 0, 100))
-    cutoff = int(round(85.0 - (sens / 100.0) * 71.0))
+    sens = float(np.clip(options.sensitivity, 0, 100)) / 100.0  # 0..1
 
-    raw_mask = np.where(ink_signal >= cutoff, np.uint8(255), np.uint8(0))
-    clean_mask = _filter_small_speckles(raw_mask, options.min_speckle)
+    # Mode-calibrated thresholds
+    if options.quality_mode == "pencil":
+        win_size = 25
+        k_strong = 0.28 - 0.14 * sens
+        k_weak = 0.15 - 0.08 * sens
+        min_dark_strong = 28.0 - 14.0 * sens
+        min_dark_weak = 14.0 - 7.0 * sens
+        global_strong = 52.0 - 26.0 * sens
+        global_weak = 32.0 - 16.0 * sens
+        chroma_strong = 28.0 - 10.0 * sens
+        chroma_weak = 17.0 - 6.0 * sens
+    elif options.quality_mode == "balanced":
+        win_size = 31
+        k_strong = 0.34 - 0.16 * sens
+        k_weak = 0.20 - 0.10 * sens
+        min_dark_strong = 42.0 - 20.0 * sens
+        min_dark_weak = 24.0 - 12.0 * sens
+        global_strong = 72.0 - 38.0 * sens
+        global_weak = 48.0 - 26.0 * sens
+        chroma_strong = 32.0 - 12.0 * sens
+        chroma_weak = 20.0 - 8.0 * sens
+    else:  # "high"
+        win_size = 31
+        k_strong = 0.32 - 0.15 * sens
+        k_weak = 0.17 - 0.09 * sens
+        min_dark_strong = 36.0 - 18.0 * sens
+        min_dark_weak = 18.0 - 9.0 * sens
+        global_strong = 64.0 - 34.0 * sens
+        global_weak = 40.0 - 22.0 * sens
+        chroma_strong = 30.0 - 12.0 * sens
+        chroma_weak = 18.0 - 7.0 * sens
+
+    win_size = min(win_size, min(h, w) | 1)
+    if win_size % 2 == 0:
+        win_size = max(3, win_size - 1)
+
+    sauvola_strong = threshold_sauvola(l_ch, window_size=win_size, k=max(0.05, k_strong))
+    sauvola_weak = threshold_sauvola(l_ch, window_size=win_size, k=max(0.02, k_weak))
+
+    strong_bool = (
+        ((l_ch < sauvola_strong) & (darkness >= min_dark_strong))
+        | (chroma >= chroma_strong)
+        | (ink_signal >= global_strong)
+    )
+    weak_bool = (
+        ((l_ch < sauvola_weak) & (darkness >= min_dark_weak))
+        | (chroma >= chroma_weak)
+        | (ink_signal >= global_weak)
+    )
+
+    strong_mask = np.where(strong_bool, np.uint8(255), np.uint8(0))
+    weak_mask = np.where(weak_bool, np.uint8(255), np.uint8(0))
+    clean_mask = _hysteresis_reconstruct(strong_mask, weak_mask)
+
+    if options.quality_mode == "pencil":
+        clean_mask = cv2.morphologyEx(
+            clean_mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        )
+
+    clean_mask = _filter_small_speckles(clean_mask, options.min_speckle)
     clean_mask = _apply_thickness_adjust(clean_mask, options.thickness_adjust)
+
+    if options.quality_mode == "high":
+        clean_mask = _smooth_binary_contours(clean_mask)
 
     color_layers, cleaned_bgr = _cluster_ink_colors(normalized_bgr, clean_mask, options)
 
-    # Build transparent RGBA buffer (alpha=255 where ink_mask > 0, alpha=0 elsewhere)
     cleaned_rgba = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGBA)
     cleaned_rgba[:, :, 3] = clean_mask
 
@@ -408,9 +586,14 @@ def extract_ink_mask_and_colors(
 def preprocess_image(data: bytes, options: PreprocessOptions | None = None) -> PreprocessResult:
     """Run the full preprocessing pipeline on raw uploaded image bytes."""
     opts = options or PreprocessOptions()
-    bgr = load_image_from_bytes(data, max_dimension=opts.max_dimension)
+    max_dim = _resolve_max_dimension(opts)
+    bgr = load_image_from_bytes(data, max_dimension=max_dim)
     if opts.auto_crop:
         bgr = auto_crop_page(bgr)
+
+    if opts.quality_mode in ("high", "pencil") and opts.shadow_strength > 0:
+        bgr = cv2.bilateralFilter(bgr, d=5, sigmaColor=28, sigmaSpace=28)
+
     normalized = remove_shadow_and_background(bgr, shadow_strength=opts.shadow_strength)
     if opts.remove_lines:
         normalized = suppress_ruled_lines(normalized)

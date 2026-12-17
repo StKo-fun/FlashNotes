@@ -1,4 +1,4 @@
-"""Centerline single-stroke vectorizer for editable stroke thickness and positions."""
+"""Centerline single-stroke vectorizer with sub-pixel ridge refinement and centripetal Catmull-Rom splines."""
 
 from __future__ import annotations
 
@@ -27,22 +27,39 @@ def _edge_key(a: tuple[int, int], b: tuple[int, int]) -> tuple[tuple[int, int], 
     return (a, b) if a <= b else (b, a)
 
 
-def _turn_angle_deg(
-    prev_pt: tuple[int, int],
-    curr_pt: tuple[int, int],
-    next_pt: tuple[int, int],
-) -> float:
-    """Angle in degrees between incoming direction (curr - prev) and outgoing (next - curr)."""
-    vx1 = curr_pt[0] - prev_pt[0]
-    vy1 = curr_pt[1] - prev_pt[1]
-    vx2 = next_pt[0] - curr_pt[0]
-    vy2 = next_pt[1] - curr_pt[1]
+def _vector_angle_deg(vx1: float, vy1: float, vx2: float, vy2: float) -> float:
     n1 = math.hypot(vx1, vy1)
     n2 = math.hypot(vx2, vy2)
     if n1 < 1e-6 or n2 < 1e-6:
         return 180.0
     cos_a = max(-1.0, min(1.0, (vx1 * vx2 + vy1 * vy2) / (n1 * n2)))
     return math.degrees(math.acos(cos_a))
+
+
+def _lookahead_branch_vector(
+    adj: dict[tuple[int, int], list[tuple[int, int]]],
+    junction: tuple[int, int],
+    first_step: tuple[int, int],
+    visited_edges: set[tuple[tuple[int, int], tuple[int, int]]],
+    max_steps: int = 4,
+) -> tuple[float, float]:
+    """Walk up to max_steps along a branch to measure its true outgoing direction."""
+    prev = junction
+    curr = first_step
+    local_visited = {_edge_key(junction, first_step)}
+    for _ in range(max_steps - 1):
+        nbrs = [
+            nb
+            for nb in adj[curr]
+            if _edge_key(curr, nb) not in visited_edges and _edge_key(curr, nb) not in local_visited
+        ]
+        if len(adj[curr]) != 2 or not nbrs:
+            break
+        nxt = nbrs[0]
+        local_visited.add(_edge_key(curr, nxt))
+        prev = curr
+        curr = nxt
+    return (float(curr[0] - junction[0]), float(curr[1] - junction[1]))
 
 
 def _build_skeleton_graph(
@@ -68,7 +85,7 @@ def _build_skeleton_graph(
 def _trace_skeleton_polylines(
     adj: dict[tuple[int, int], list[tuple[int, int]]],
 ) -> list[tuple[list[tuple[int, int]], bool]]:
-    """Trace an 8-connected skeleton graph into ordered polylines + closed flag."""
+    """Trace an 8-connected skeleton graph using multi-pixel tangent lookback at junctions."""
     if not adj:
         return []
 
@@ -78,7 +95,6 @@ def _trace_skeleton_polylines(
     def walk(start: tuple[int, int], first_next: tuple[int, int]) -> tuple[list[tuple[int, int]], bool]:
         pts = [start, first_next]
         visited_edges.add(_edge_key(start, first_next))
-        prev = start
         curr = first_next
 
         while True:
@@ -93,9 +109,21 @@ def _trace_skeleton_polylines(
             if deg == 2:
                 nxt = unvisited[0]
             elif deg >= 3:
-                # At a junction, continue only if a branch is nearly collinear (< 45 deg turn)
-                best_nb = min(unvisited, key=lambda nb: _turn_angle_deg(prev, curr, nb))
-                if _turn_angle_deg(prev, curr, best_nb) < 45.0:
+                lookback = min(5, len(pts) - 1)
+                anchor = pts[-1 - lookback]
+                in_vx = float(curr[0] - anchor[0])
+                in_vy = float(curr[1] - anchor[1])
+
+                best_nb = None
+                best_angle = 180.0
+                for nb in unvisited:
+                    out_vx, out_vy = _lookahead_branch_vector(adj, curr, nb, visited_edges)
+                    ang = _vector_angle_deg(in_vx, in_vy, out_vx, out_vy)
+                    if ang < best_angle:
+                        best_angle = ang
+                        best_nb = nb
+
+                if best_nb is not None and best_angle < 38.0:
                     nxt = best_nb
                 else:
                     return pts, False
@@ -104,10 +132,8 @@ def _trace_skeleton_polylines(
 
             visited_edges.add(_edge_key(curr, nxt))
             pts.append(nxt)
-            prev = curr
             curr = nxt
 
-    # 1. Start from endpoints (deg == 1) first, then junctions (deg >= 3)
     endpoints = sorted([pt for pt, nbrs in adj.items() if len(nbrs) == 1])
     junctions = sorted([pt for pt, nbrs in adj.items() if len(nbrs) >= 3])
 
@@ -116,18 +142,15 @@ def _trace_skeleton_polylines(
             if _edge_key(start, nb) in visited_edges:
                 continue
             pts, is_closed = walk(start, nb)
-            # Prune tiny 1-2 px spurs originating at junctions unless isolated
             if len(pts) <= 2 and len(adj[start]) >= 3 and len(adj[pts[-1]]) >= 3:
                 continue
             if len(pts) == 2 and (len(adj[start]) >= 3 or len(adj[pts[-1]]) >= 3):
-                # Keep only if not a tiny junction spur
                 if len(adj[start]) >= 3 and len(adj[pts[-1]]) == 1:
                     continue
                 if len(adj[pts[-1]]) >= 3 and len(adj[start]) == 1:
                     continue
             polylines.append((pts, is_closed))
 
-    # 2. Trace remaining degree-2 closed loops
     for start in sorted(adj.keys()):
         for nb in adj[start]:
             if _edge_key(start, nb) in visited_edges:
@@ -139,45 +162,109 @@ def _trace_skeleton_polylines(
     return polylines
 
 
-def _simplify_polyline(
+def _refine_subpixel_ridge(
     pts: list[tuple[int, int]],
+    dist: np.ndarray,
+    closed: bool,
+    adj_local: dict[tuple[int, int], list[tuple[int, int]]],
+    offset_x: int,
+    offset_y: int,
+) -> list[tuple[float, float]]:
+    """Nudge skeleton pixels up to +-0.45 px toward the distance-transform ridge center."""
+    h, w = dist.shape
+    n = len(pts)
+    refined: list[tuple[float, float]] = []
+    for idx, (x, y) in enumerate(pts):
+        is_end = (not closed) and (idx == 0 or idx == n - 1)
+        local_pt = (x - offset_x, y - offset_y)
+        is_junction = len(adj_local.get(local_pt, ())) >= 3
+        if is_end or is_junction or x <= 0 or y <= 0 or x >= w - 1 or y >= h - 1:
+            refined.append((float(x), float(y)))
+            continue
+
+        patch = dist[y - 1 : y + 2, x - 1 : x + 2]
+        total = float(np.sum(patch))
+        if total <= 1e-6:
+            refined.append((float(x), float(y)))
+            continue
+
+        # Weighted centroid relative to center (dx, dy in [-1, 1])
+        dx = float(np.sum(patch[:, 2]) - np.sum(patch[:, 0])) / total
+        dy = float(np.sum(patch[2, :]) - np.sum(patch[0, :])) / total
+        dx = max(-0.45, min(0.45, dx))
+        dy = max(-0.45, min(0.45, dy))
+        refined.append((float(x) + dx, float(y) + dy))
+    return refined
+
+
+def _laplacian_smooth_preserve_corners(
+    pts: list[tuple[float, float]],
+    closed: bool,
+) -> list[tuple[float, float]]:
+    """One pass of corner-preserving weighted Laplacian smoothing."""
+    n = len(pts)
+    if n <= 3:
+        return pts
+
+    out = list(pts)
+    for i in range(n):
+        if not closed and (i == 0 or i == n - 1):
+            continue
+        p_prev = pts[(i - 1) % n]
+        p_curr = pts[i]
+        p_next = pts[(i + 1) % n]
+        turn = _vector_angle_deg(
+            p_curr[0] - p_prev[0],
+            p_curr[1] - p_prev[1],
+            p_next[0] - p_curr[0],
+            p_next[1] - p_curr[1],
+        )
+        if turn > 60.0:
+            continue
+        out[i] = (
+            0.2 * p_prev[0] + 0.6 * p_curr[0] + 0.2 * p_next[0],
+            0.2 * p_prev[1] + 0.6 * p_curr[1] + 0.2 * p_next[1],
+        )
+    return out
+
+
+def _simplify_polyline(
+    pts: list[tuple[float, float]],
     closed: bool,
     epsilon: float,
 ) -> list[tuple[float, float]]:
-    """Simplify polyline with Douglas-Peucker while preserving open endpoints."""
+    """Simplify polyline with Douglas-Peucker while keeping endpoints exact."""
     if len(pts) <= 2:
-        return [(float(x), float(y)) for x, y in pts]
+        return list(pts)
 
     arr = np.array(pts, dtype=np.float32).reshape((-1, 1, 2))
-    approx = cv2.approxPolyDP(arr, max(0.35, float(epsilon)), closed)
+    approx = cv2.approxPolyDP(arr, max(0.3, float(epsilon)), closed)
     simplified = [(float(p[0][0]), float(p[0][1])) for p in approx]
 
     if not closed and len(simplified) >= 2:
-        simplified[0] = (float(pts[0][0]), float(pts[0][1]))
-        simplified[-1] = (float(pts[-1][0]), float(pts[-1][1]))
+        simplified[0] = pts[0]
+        simplified[-1] = pts[-1]
     return simplified
 
 
-def _catmull_rom_to_svg_d(pts: list[tuple[float, float]], closed: bool) -> str:
-    """Convert simplified polyline into a smooth SVG path, keeping sharp corners crisp."""
+def _centripetal_catmull_rom_to_svg_d(pts: list[tuple[float, float]], closed: bool) -> str:
+    """Convert simplified polyline into smooth Centripetal Catmull-Rom (alpha=0.5) SVG path."""
     n = len(pts)
     if n == 0:
         return ""
     if n == 1:
         x, y = pts[0]
-        return f"M{x:.1f} {y:.1f} L{x + 0.1:.1f} {y:.1f}"
+        return f"M{x:.2f} {y:.2f} L{x + 0.1:.2f} {y:.2f}"
     if n == 2:
         (x0, y0), (x1, y1) = pts
-        d = f"M{x0:.1f} {y0:.1f} L{x1:.1f} {y1:.1f}"
+        d = f"M{x0:.2f} {y0:.2f} L{x1:.2f} {y1:.2f}"
         return f"{d} Z" if closed else d
 
-    # For closed loops, remove duplicate closing point if present
     work = list(pts)
     if closed and math.hypot(work[0][0] - work[-1][0], work[0][1] - work[-1][1]) < 1.5 and len(work) > 3:
         work.pop()
     m = len(work)
 
-    # Precompute sharp-corner flags (interior turn > 65 degrees -> keep sharp line segments)
     sharp = [False] * m
     for i in range(m):
         if not closed and (i == 0 or i == m - 1):
@@ -185,44 +272,81 @@ def _catmull_rom_to_svg_d(pts: list[tuple[float, float]], closed: bool) -> str:
         p_prev = work[(i - 1) % m]
         p_curr = work[i]
         p_next = work[(i + 1) % m]
-        v1x, v1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
-        v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
-        n1, n2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
-        if n1 > 1e-4 and n2 > 1e-4:
-            cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
-            if math.degrees(math.acos(cos_a)) > 65.0:
-                sharp[i] = True
+        turn = _vector_angle_deg(
+            p_curr[0] - p_prev[0],
+            p_curr[1] - p_prev[1],
+            p_next[0] - p_curr[0],
+            p_next[1] - p_curr[1],
+        )
+        if turn > 62.0:
+            sharp[i] = True
 
-    parts = [f"M{work[0][0]:.1f} {work[0][1]:.1f}"]
+    def knot_step(a: tuple[float, float], b: tuple[float, float]) -> float:
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        return max(1e-3, math.sqrt(d))  # alpha = 0.5 -> d^0.5
+
+    parts = [f"M{work[0][0]:.2f} {work[0][1]:.2f}"]
     seg_count = m if closed else m - 1
-    tension = 6.0  # Standard Catmull-Rom / 6 factor
 
     for i in range(seg_count):
         p1 = work[i]
-        p2 = work[(i + 1) % m]
+        idx2 = (i + 1) % m
+        p2 = work[idx2]
 
-        if sharp[i] and sharp[(i + 1) % m]:
-            parts.append(f"L{p2[0]:.1f} {p2[1]:.1f}")
+        if sharp[i] and sharp[idx2]:
+            parts.append(f"L{p2[0]:.2f} {p2[1]:.2f}")
             continue
 
-        p0 = work[(i - 1) % m] if (closed or i > 0) else p1
-        p3 = work[(i + 2) % m] if (closed or i + 2 < m) else p2
+        if closed or i > 0:
+            p0 = work[(i - 1) % m]
+        else:
+            p0 = (2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1])
+
+        if closed or i + 2 < m:
+            p3 = work[(i + 2) % m]
+        else:
+            p3 = (2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1])
+
+        dt01 = knot_step(p0, p1)
+        dt12 = knot_step(p1, p2)
+        dt23 = knot_step(p2, p3)
 
         if sharp[i]:
-            c1x, c1y = p1[0] + (p2[0] - p1[0]) / 3.0, p1[1] + (p2[1] - p1[1]) / 3.0
+            c1x = p1[0] + (p2[0] - p1[0]) / 3.0
+            c1y = p1[1] + (p2[1] - p1[1]) / 3.0
         else:
-            c1x = p1[0] + (p2[0] - p0[0]) / tension
-            c1y = p1[1] + (p2[1] - p0[1]) / tension
+            m1x = dt12 * (
+                (p1[0] - p0[0]) / dt01
+                - (p2[0] - p0[0]) / (dt01 + dt12)
+                + (p2[0] - p1[0]) / dt12
+            )
+            m1y = dt12 * (
+                (p1[1] - p0[1]) / dt01
+                - (p2[1] - p0[1]) / (dt01 + dt12)
+                + (p2[1] - p1[1]) / dt12
+            )
+            c1x = p1[0] + m1x / 3.0
+            c1y = p1[1] + m1y / 3.0
 
-        idx_next = (i + 1) % m
-        if sharp[idx_next]:
-            c2x, c2y = p2[0] - (p2[0] - p1[0]) / 3.0, p2[1] - (p2[1] - p1[1]) / 3.0
+        if sharp[idx2]:
+            c2x = p2[0] - (p2[0] - p1[0]) / 3.0
+            c2y = p2[1] - (p2[1] - p1[1]) / 3.0
         else:
-            c2x = p2[0] - (p3[0] - p1[0]) / tension
-            c2y = p2[1] - (p3[1] - p1[1]) / tension
+            m2x = dt12 * (
+                (p2[0] - p1[0]) / dt12
+                - (p3[0] - p1[0]) / (dt12 + dt23)
+                + (p3[0] - p2[0]) / dt23
+            )
+            m2y = dt12 * (
+                (p2[1] - p1[1]) / dt12
+                - (p3[1] - p1[1]) / (dt12 + dt23)
+                + (p3[1] - p2[1]) / dt23
+            )
+            c2x = p2[0] - m2x / 3.0
+            c2y = p2[1] - m2y / 3.0
 
         parts.append(
-            f"C{c1x:.1f} {c1y:.1f} {c2x:.1f} {c2y:.1f} {p2[0]:.1f} {p2[1]:.1f}"
+            f"C{c1x:.2f} {c1y:.2f} {c2x:.2f} {c2y:.2f} {p2[0]:.2f} {p2[1]:.2f}"
         )
 
     if closed:
@@ -250,7 +374,6 @@ def vectorize_centerline(
             layer_mask, connectivity=8
         )
 
-        # Skeletonize once for the entire color layer, then process per connected component
         full_skel = skeletonize(layer_mask > 0)
 
         for cc_id in range(1, num_cc):
@@ -266,7 +389,6 @@ def vectorize_centerline(
             )
             skel_count = int(np.sum(comp_skel))
 
-            # Tiny dot components (periods, i-dots, punctuation)
             if (bw <= 7 and bh <= 7) or skel_count <= 2:
                 cx, cy = cc_centroids[cc_id]
                 est_diam = max(1.5, 2.0 * math.sqrt(area / math.pi)) * stroke_scale
@@ -281,7 +403,7 @@ def vectorize_centerline(
                         "stroke-width": f"{sw:.2f}",
                         "stroke-linecap": "round",
                         "stroke-linejoin": "round",
-                        "d": f"M{cx:.1f} {cy:.1f} L{cx + 0.1:.1f} {cy:.1f}",
+                        "d": f"M{cx:.2f} {cy:.2f} L{cx + 0.1:.2f} {cy:.2f}",
                     }
                 )
                 stroke_idx += 1
@@ -294,15 +416,15 @@ def vectorize_centerline(
                 if len(pts_local) < 2 and not is_closed:
                     continue
 
-                # Offset back to full-image coordinates
-                pts = [(lx + x0, ly + y0) for lx, ly in pts_local]
-
-                radii = [float(dist[py, px]) for px, py in pts]
+                pts_full = [(lx + x0, ly + y0) for lx, ly in pts_local]
+                radii = [float(dist[py, px]) for px, py in pts_full]
                 median_r = float(np.median(radii)) if radii else 1.5
                 sw = max(1.0, min(40.0, 2.0 * median_r * stroke_scale))
 
-                simplified = _simplify_polyline(pts, is_closed, epsilon=smoothing)
-                d_str = _catmull_rom_to_svg_d(simplified, is_closed)
+                refined = _refine_subpixel_ridge(pts_full, dist, is_closed, adj, x0, y0)
+                smoothed = _laplacian_smooth_preserve_corners(refined, is_closed)
+                simplified = _simplify_polyline(smoothed, is_closed, epsilon=smoothing)
+                d_str = _centripetal_catmull_rom_to_svg_d(simplified, is_closed)
                 if not d_str:
                     continue
 

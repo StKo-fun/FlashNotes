@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja">
+<html lang="ja" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta
@@ -7,91 +7,151 @@
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <title>FlashNotes — ノート画像 SVG変換 &amp; iPadエディタ</title>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>FlashNotes Studio — Note to Editable Vector SVG</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&family=Noto+Sans+JP:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Navigation Bar -->
+    <!-- Top Studio Bar -->
     <header class="topbar">
       <div class="topbar-left">
         <button id="btn-toggle-left" class="icon-btn" title="変換設定パネルを開閉" aria-label="変換設定パネルを開閉">
-          ☰
+          <svg viewBox="0 0 24 24" class="ico"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
         </button>
+
         <div class="brand">
-          <span class="brand-mark">FN</span>
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" class="ico-brand">
+              <path d="M12 19l7-7 3 3-7 7-3-3z"/>
+              <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/>
+              <path d="M2 2l7.586 7.586"/>
+              <circle cx="11" cy="11" r="2"/>
+            </svg>
+          </span>
           <div class="brand-text">
-            <h1>FlashNotes</h1>
-            <span class="brand-sub">Shadow-Free Note to Editable SVG</span>
+            <h1>FlashNotes <span class="studio-tag">STUDIO</span></h1>
+            <span class="brand-sub">Sauvola + Centripetal Vectorizer</span>
           </div>
         </div>
-        <input
-          id="note-title-input"
-          class="note-title-input"
-          type="text"
-          value="無題のノート"
-          aria-label="ノートタイトル"
-          placeholder="ノート名..."
-        />
+
+        <div class="title-pill">
+          <svg viewBox="0 0 24 24" class="ico-xs"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+          <input
+            id="note-title-input"
+            class="note-title-input"
+            type="text"
+            value="無題のノート"
+            aria-label="ノートタイトル"
+            placeholder="ノート名..."
+          />
+        </div>
       </div>
 
       <div class="topbar-actions">
         <label class="btn btn-primary file-trigger" title="写真やSVGを開く">
-          <span>📷 画像 / SVG</span>
+          <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>画像 / SVG</span>
           <input id="file-input" type="file" accept="image/*,.svg" hidden />
         </label>
+
         <button id="btn-open-notes" class="btn btn-ghost" title="保存済みノート一覧">
-          📚 ノート一覧 <span id="notes-count-badge" class="badge">0</span>
+          <svg viewBox="0 0 24 24" class="ico"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span class="hide-sm">ノート一覧</span>
+          <span id="notes-count-badge" class="badge">0</span>
         </button>
+
         <button id="btn-save-note" class="btn btn-ghost" title="サーバーに保存 (PC⇔iPad共有)">
-          💾 保存
+          <svg viewBox="0 0 24 24" class="ico"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          <span class="hide-sm">保存</span>
         </button>
+
         <button id="btn-ipad-qr" class="btn btn-ghost" title="iPadで開くQRコード">
-          📱 iPad連携
+          <svg viewBox="0 0 24 24" class="ico"><rect x="4" y="2" width="16" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span class="hide-sm">iPad連携</span>
         </button>
+
         <div class="btn-group">
           <button id="btn-download-svg" class="btn btn-accent" title="SVGファイルを書き出し">
-            ⬇ SVG
+            <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>SVG</span>
           </button>
-          <button id="btn-download-png" class="btn btn-ghost" title="PNG画像を書き出し">
-            PNG
+          <button id="btn-download-png" class="btn btn-ghost" title="高解像度PNG画像を書き出し">
+            <span>PNG</span>
           </button>
         </div>
+
+        <button id="btn-theme-toggle" class="icon-btn" title="ダーク / ライトテーマ切替" aria-label="テーマ切替">
+          <svg id="ico-sun" viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <svg id="ico-moon" viewBox="0 0 24 24" class="ico hidden"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+
         <button id="btn-toggle-right" class="icon-btn" title="スタイル調整パネルを開閉" aria-label="スタイル調整パネルを開閉">
-          ⚙
+          <svg viewBox="0 0 24 24" class="ico"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
         </button>
       </div>
     </header>
 
-    <!-- Main 3-Column Workspace -->
+    <!-- Main 3-Column Studio Workspace -->
     <main class="workspace">
-      <!-- Left Panel: OpenCV & VTracer Conversion Settings -->
+      <!-- Left Studio Panel: Preprocessing & Vectorization -->
       <aside id="left-panel" class="side-panel left-panel">
         <div class="panel-header">
-          <h2>画像変換設定</h2>
-          <button id="btn-close-left" class="icon-btn mobile-only" aria-label="閉じる">✕</button>
+          <div class="panel-title-row">
+            <svg viewBox="0 0 24 24" class="ico-sm"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <h2>変換スタジオ</h2>
+          </div>
+          <button id="btn-close-left" class="icon-btn mobile-only" aria-label="閉じる">
+            <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
 
         <div class="panel-scroll">
           <!-- Dropzone -->
           <div id="dropzone" class="dropzone" tabindex="0">
-            <div class="dropzone-icon">📝</div>
+            <div class="dropzone-icon">
+              <svg viewBox="0 0 24 24" class="ico-lg"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            </div>
             <p class="dropzone-title">ノート画像をドロップ / 選択</p>
-            <p class="dropzone-hint">JPG / PNG / WebP / HEIC / SVG</p>
+            <p class="dropzone-hint">JPG・PNG・WebP・SVG 対応</p>
           </div>
 
           <div id="source-preview-card" class="source-preview-card hidden">
             <img id="source-thumb" alt="元画像プレビュー" />
             <div class="source-meta">
               <span id="source-filename" class="truncate">image.jpg</span>
-              <span id="convert-stats" class="stats-pill">未変換</span>
+              <span id="convert-stats" class="stats-pill">待機中</span>
             </div>
           </div>
 
-          <!-- Engine Selection -->
+          <!-- Quality Model Preset -->
           <div class="control-group">
-            <label class="group-label">ベクトル化エンジン</label>
+            <label class="group-label">抽出モデル精度</label>
+            <div class="segmented segmented-3" id="quality-mode-group">
+              <button type="button" class="seg-btn active" data-quality="high">
+                高精度
+                <small>Sauvola+滑らか</small>
+              </button>
+              <button type="button" class="seg-btn" data-quality="balanced">
+                標準
+                <small>高速バランス</small>
+              </button>
+              <button type="button" class="seg-btn" data-quality="pencil">
+                鉛筆・細線
+                <small>薄い線も拾う</small>
+              </button>
+            </div>
+          </div>
+
+          <!-- Vectorization Engine -->
+          <div class="control-group">
+            <label class="group-label">ベクトル化方式</label>
             <div class="segmented" id="engine-group">
               <button type="button" class="seg-btn active" data-engine="centerline">
                 ストローク線
@@ -99,7 +159,7 @@
               </button>
               <button type="button" class="seg-btn" data-engine="vtracer">
                 VTracer輪郭
-                <small>文字再現度◎</small>
+                <small>ハネ・塗り再現◎</small>
               </button>
             </div>
           </div>
@@ -108,7 +168,7 @@
           <div class="control-group">
             <label class="group-label">カラーモード</label>
             <div class="segmented" id="color-mode-group">
-              <button type="button" class="seg-btn active" data-color-mode="color">カラー保持</button>
+              <button type="button" class="seg-btn active" data-color-mode="color">マルチカラー</button>
               <button type="button" class="seg-btn" data-color-mode="monochrome">単色インク</button>
             </div>
           </div>
@@ -128,105 +188,116 @@
             </div>
           </div>
 
-          <!-- OpenCV Preprocessing Sliders -->
-          <div class="control-row">
-            <div class="row-head">
-              <label for="opt-sensitivity">インク検出感度</label>
-              <span id="val-sensitivity" class="val-badge">52</span>
-            </div>
-            <input id="opt-sensitivity" type="range" min="10" max="95" step="1" value="52" />
-          </div>
-
-          <div class="control-row">
-            <div class="row-head">
-              <label for="opt-shadow">影・紙色除去の強さ</label>
-              <span id="val-shadow" class="val-badge">65</span>
-            </div>
-            <input id="opt-shadow" type="range" min="0" max="100" step="1" value="65" />
-          </div>
-
-          <div class="control-row">
-            <div class="row-head">
-              <label for="opt-speckle">ノイズ除去 (最小px)</label>
-              <span id="val-speckle" class="val-badge">6</span>
-            </div>
-            <input id="opt-speckle" type="range" min="1" max="40" step="1" value="6" />
-          </div>
-
-          <div class="control-row">
-            <div class="row-head">
-              <label for="opt-smoothing">曲線のなめらかさ</label>
-              <span id="val-smoothing" class="val-badge">1.6</span>
-            </div>
-            <input id="opt-smoothing" type="range" min="0.5" max="4.5" step="0.1" value="1.6" />
-          </div>
-
-          <div class="control-row">
-            <div class="row-head">
-              <label for="opt-thickness">二値化 太さ補正</label>
-              <span id="val-thickness" class="val-badge">0</span>
-            </div>
-            <input id="opt-thickness" type="range" min="-3" max="3" step="1" value="0" />
-          </div>
-
-          <div id="stroke-scale-row" class="control-row">
-            <div class="row-head">
-              <label for="opt-stroke-scale">初期線幅倍率</label>
-              <span id="val-stroke-scale" class="val-badge">1.0x</span>
-            </div>
-            <input id="opt-stroke-scale" type="range" min="0.5" max="2.5" step="0.1" value="1.0" />
-          </div>
-
           <div class="checkbox-list">
             <label class="check-item">
-              <input id="opt-remove-lines" type="checkbox" />
+              <input id="opt-remove-lines" type="checkbox" checked />
               <span>ノート罫線・方眼線を除去</span>
             </label>
             <label class="check-item">
               <input id="opt-auto-crop" type="checkbox" />
               <span>自動遠近トリミング</span>
             </label>
-            <label class="check-item">
-              <input id="opt-auto-reconvert" type="checkbox" checked />
-              <span>設定変更時に自動再変換</span>
-            </label>
           </div>
 
+          <!-- Collapsible Fine-Tuning Sliders -->
+          <details class="tuning-details" open>
+            <summary>詳細チューニング</summary>
+            <div class="tuning-body">
+              <div class="control-row">
+                <div class="row-head">
+                  <label for="opt-sensitivity">インク検出感度</label>
+                  <span id="val-sensitivity" class="val-badge">52</span>
+                </div>
+                <input id="opt-sensitivity" type="range" min="10" max="95" step="1" value="52" />
+              </div>
+
+              <div class="control-row">
+                <div class="row-head">
+                  <label for="opt-shadow">影・紙色除去</label>
+                  <span id="val-shadow" class="val-badge">65</span>
+                </div>
+                <input id="opt-shadow" type="range" min="0" max="100" step="1" value="65" />
+              </div>
+
+              <div class="control-row">
+                <div class="row-head">
+                  <label for="opt-speckle">ノイズ除去 (最小px)</label>
+                  <span id="val-speckle" class="val-badge">6</span>
+                </div>
+                <input id="opt-speckle" type="range" min="1" max="40" step="1" value="6" />
+              </div>
+
+              <div class="control-row">
+                <div class="row-head">
+                  <label for="opt-smoothing">曲線のなめらかさ</label>
+                  <span id="val-smoothing" class="val-badge">1.6</span>
+                </div>
+                <input id="opt-smoothing" type="range" min="0.5" max="4.5" step="0.1" value="1.6" />
+              </div>
+
+              <div class="control-row">
+                <div class="row-head">
+                  <label for="opt-thickness">抽出太さ補正</label>
+                  <span id="val-thickness" class="val-badge">0</span>
+                </div>
+                <input id="opt-thickness" type="range" min="-3" max="3" step="1" value="0" />
+              </div>
+
+              <div id="stroke-scale-row" class="control-row">
+                <div class="row-head">
+                  <label for="opt-stroke-scale">初期線幅倍率</label>
+                  <span id="val-stroke-scale" class="val-badge">1.0x</span>
+                </div>
+                <input id="opt-stroke-scale" type="range" min="0.5" max="2.5" step="0.1" value="1.0" />
+              </div>
+
+              <label class="check-item">
+                <input id="opt-auto-reconvert" type="checkbox" checked />
+                <span>設定変更時に自動再変換</span>
+              </label>
+            </div>
+          </details>
+
           <button id="btn-reconvert" class="btn btn-primary full-width" disabled>
-            ✨ この設定で再変換
+            <svg viewBox="0 0 24 24" class="ico"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>この設定で再変換</span>
           </button>
         </div>
       </aside>
 
-      <!-- Center: Interactive SVG Canvas & View Switcher -->
+      <!-- Center: Interactive SVG Canvas & Split Comparison -->
       <section class="canvas-area">
-        <!-- Sub-toolbar: View mode, Paper background, Zoom -->
+        <!-- Sub-toolbar -->
         <div class="canvas-subbar">
           <div class="view-tabs" id="view-tabs">
             <button type="button" class="tab-btn active" data-view="svg">SVG編集</button>
-            <button type="button" class="tab-btn" data-view="cleaned">影除去プレビュー</button>
-            <button type="button" class="tab-btn" data-view="original">元画像比較</button>
+            <button type="button" class="tab-btn" data-view="split">前後比較</button>
+            <button type="button" class="tab-btn" data-view="cleaned">影除去画像</button>
           </div>
 
           <div class="paper-controls">
-            <label class="inline-label" for="paper-style-select">用紙:</label>
+            <label class="inline-label" for="paper-style-select">用紙</label>
             <select id="paper-style-select" class="compact-select">
               <option value="white">白紙</option>
-              <option value="transparent">透明(チェッカー)</option>
+              <option value="transparent">透明</option>
               <option value="lined">横罫線</option>
               <option value="grid">方眼</option>
               <option value="dots">ドット方眼</option>
             </select>
             <label class="check-inline" title="SVG書き出し時に用紙の背景・罫線を含める">
               <input id="opt-export-paper" type="checkbox" />
-              <span>背景も書き出す</span>
+              <span>背景も出力</span>
             </label>
           </div>
 
           <div class="zoom-controls">
-            <button id="btn-zoom-out" class="icon-btn-sm" title="縮小">－</button>
+            <button id="btn-zoom-out" class="icon-btn-sm" title="縮小">
+              <svg viewBox="0 0 24 24" class="ico-xs"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
             <button id="btn-zoom-reset" class="zoom-readout" title="100%にリセット">100%</button>
-            <button id="btn-zoom-in" class="icon-btn-sm" title="拡大">＋</button>
+            <button id="btn-zoom-in" class="icon-btn-sm" title="拡大">
+              <svg viewBox="0 0 24 24" class="ico-xs"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
             <button id="btn-zoom-fit" class="btn-mini" title="画面に合わせる">全体</button>
           </div>
         </div>
@@ -249,58 +320,99 @@
             </div>
           </div>
 
-          <!-- Image Comparison Views (hidden unless selected) -->
-          <div id="image-compare-view" class="image-compare-view hidden">
-            <img id="compare-img" alt="比較画像" />
+          <!-- Split Before/After Curtain View -->
+          <div id="split-compare-view" class="split-compare-view hidden" style="--split: 50%;">
+            <div class="split-frame">
+              <img id="split-img-after" class="split-img split-after" alt="影除去後" />
+              <div class="split-before-clip">
+                <img id="split-img-before" class="split-img split-before" alt="元画像" />
+              </div>
+              <div id="split-handle" class="split-handle" role="slider" aria-label="前後比較スライダー">
+                <div class="split-line"></div>
+                <div class="split-knob">
+                  <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="15 18 9 12 15 6"/></svg>
+                  <svg viewBox="0 0 24 24" class="ico-xs"><polyline points="9 18 15 12 9 6"/></svg>
+                </div>
+              </div>
+              <span class="split-tag split-tag-left">撮影画像 (Before)</span>
+              <span class="split-tag split-tag-right">影・罫線除去 (After)</span>
+            </div>
           </div>
 
-          <!-- Empty Hint Banner -->
-          <div id="empty-hint" class="empty-hint">
-            <p>📷 ノート画像を読み込むか、そのままペンで書き始められます</p>
+          <!-- Single Cleaned Image View -->
+          <div id="image-compare-view" class="image-compare-view hidden">
+            <img id="compare-img" alt="影除去プレビュー" />
+          </div>
+
+          <!-- Hero Onboarding Glass Card -->
+          <div id="empty-hero" class="empty-hero">
+            <div class="hero-badge">OpenCV Sauvola × VTracer × Vector Editor</div>
+            <h2>手書きノートを、編集できるベクターへ。</h2>
+            <p>
+              暗い影やノート罫線を自動で消し、iPad の Apple Pencil で続きを書いたり、
+              あとから太さ・色・位置を自在に調整できる SVG に変換します。
+            </p>
+            <div class="hero-actions">
+              <button id="btn-hero-upload" type="button" class="btn btn-primary">
+                <svg viewBox="0 0 24 24" class="ico"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>ノート画像を選ぶ</span>
+              </button>
+              <button id="btn-hero-sample" type="button" class="btn btn-accent">
+                <svg viewBox="0 0 24 24" class="ico"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>サンプルノートで試す</span>
+              </button>
+              <button id="btn-hero-blank" type="button" class="btn btn-ghost">
+                <svg viewBox="0 0 24 24" class="ico"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>
+                <span>白紙にペンで書く</span>
+              </button>
+            </div>
           </div>
 
           <!-- Processing Overlay -->
           <div id="loading-overlay" class="loading-overlay hidden">
             <div class="spinner"></div>
-            <p>影を除去してSVG変換中...</p>
+            <p>影・罫線を除去して高精度ベクトル変換中...</p>
           </div>
         </div>
 
-        <!-- Bottom Floating iPad-friendly Tool Dock -->
+        <!-- Bottom Floating Glass Tool Dock -->
         <div class="tool-dock" role="toolbar" aria-label="描画・編集ツール">
           <button type="button" class="tool-btn active" data-tool="select" title="選択・移動・拡大縮小">
-            <span class="tool-ico">↖</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/><path d="M13 13l6 6"/></svg>
             <span class="tool-lbl">選択</span>
           </button>
           <button type="button" class="tool-btn" data-tool="lasso" title="投げ縄で囲んで選択">
-            <span class="tool-ico">⭘</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M7 22a5 5 0 0 1-2-4"/><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1"/></svg>
             <span class="tool-lbl">投げ縄</span>
           </button>
           <button type="button" class="tool-btn" data-tool="pen" title="ペンで追記">
-            <span class="tool-ico">✒</span>
+            <span class="pen-preview-wrap">
+              <svg viewBox="0 0 24 24" class="ico"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>
+              <span id="dock-pen-dot" class="dock-pen-dot"></span>
+            </span>
             <span class="tool-lbl">ペン</span>
           </button>
           <button type="button" class="tool-btn" data-tool="marker" title="蛍光マーカー">
-            <span class="tool-ico">🖍</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M9 11l-6 6v3h9l3-3"/><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
             <span class="tool-lbl">マーカー</span>
           </button>
           <button type="button" class="tool-btn" data-tool="eraser" title="なぞって消去">
-            <span class="tool-ico">⌫</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M20 20H7L3 16a2 2 0 0 1 0-2.8l9.9-9.9a2 2 0 0 1 2.8 0l5 5a2 2 0 0 1 0 2.8L11.8 20"/></svg>
             <span class="tool-lbl">消しゴム</span>
           </button>
           <button type="button" class="tool-btn" data-tool="pan" title="キャンバスを移動">
-            <span class="tool-ico">✋</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.5L3.3 16a2 2 0 0 1 2.8-2.8L8 15"/></svg>
             <span class="tool-lbl">移動</span>
           </button>
 
           <div class="dock-divider"></div>
 
           <button type="button" id="btn-undo" class="tool-btn" title="元に戻す (Ctrl+Z)" disabled>
-            <span class="tool-ico">↶</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
             <span class="tool-lbl">戻す</span>
           </button>
           <button type="button" id="btn-redo" class="tool-btn" title="やり直す (Ctrl+Shift+Z)" disabled>
-            <span class="tool-ico">↷</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
             <span class="tool-lbl">進む</span>
           </button>
 
@@ -310,20 +422,25 @@
             type="button"
             id="btn-pencil-only"
             class="tool-btn toggle-btn"
-            title="オンにすると指はスクロール専用・Apple Pencilのみで描画します"
+            title="オンにすると指は移動専用・Apple Pencilのみで描画します"
             aria-pressed="false"
           >
-            <span class="tool-ico">✏</span>
+            <svg viewBox="0 0 24 24" class="ico"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
             <span class="tool-lbl">Pencil専用</span>
           </button>
         </div>
       </section>
 
-      <!-- Right Panel: Style, Thickness, Color, Position Inspector -->
+      <!-- Right Studio Inspector: Style, Thickness, Color, Position -->
       <aside id="right-panel" class="side-panel right-panel">
         <div class="panel-header">
-          <h2>太さ・色・位置</h2>
-          <button id="btn-close-right" class="icon-btn mobile-only" aria-label="閉じる">✕</button>
+          <div class="panel-title-row">
+            <svg viewBox="0 0 24 24" class="ico-sm"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <h2>太さ・色・位置</h2>
+          </div>
+          <button id="btn-close-right" class="icon-btn mobile-only" aria-label="閉じる">
+            <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
 
         <div class="panel-scroll">
@@ -348,7 +465,7 @@
             </div>
             <input id="insp-stroke-width" type="range" min="0.5" max="28" step="0.5" value="3.0" />
             <p id="vtracer-width-hint" class="hint-text hidden">
-              VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「ストローク線」モードがおすすめです。
+              VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「ストローク線」方式が最適です。
             </p>
           </div>
 
@@ -381,20 +498,26 @@
 
           <!-- Detected Colors Legend -->
           <div id="detected-colors-section" class="control-group hidden">
-            <label class="group-label">抽出されたインク色 (タップで選択)</label>
+            <label class="group-label">抽出されたインク色（クリックで選択）</label>
             <div id="detected-colors-list" class="detected-colors-list"></div>
           </div>
 
           <!-- Object Actions -->
           <div class="control-group">
-            <label class="group-label">選択オブジェクト操作</label>
+            <label class="group-label">オブジェクト操作</label>
             <div class="action-grid">
-              <button id="btn-duplicate" type="button" class="btn btn-ghost" disabled>📋 複製</button>
-              <button id="btn-delete" type="button" class="btn btn-danger" disabled>🗑 削除</button>
-              <button id="btn-bring-front" type="button" class="btn btn-ghost" disabled>⬆ 最前面</button>
-              <button id="btn-send-back" type="button" class="btn btn-ghost" disabled>⬇ 最背面</button>
+              <button id="btn-duplicate" type="button" class="btn btn-ghost" disabled>
+                <svg viewBox="0 0 24 24" class="ico-sm"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span>複製</span>
+              </button>
+              <button id="btn-delete" type="button" class="btn btn-danger" disabled>
+                <svg viewBox="0 0 24 24" class="ico-sm"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                <span>削除</span>
+              </button>
+              <button id="btn-bring-front" type="button" class="btn btn-ghost" disabled>最前面へ</button>
+              <button id="btn-send-back" type="button" class="btn btn-ghost" disabled>最背面へ</button>
             </div>
-            <div class="nudge-pad" title="選択要素を4pxずつ微調整">
+            <div class="nudge-pad" title="選択要素を6pxずつ微調整">
               <button type="button" class="nudge-btn" data-dx="0" data-dy="-6" disabled>▲</button>
               <div class="nudge-mid">
                 <button type="button" class="nudge-btn" data-dx="-6" data-dy="0" disabled>◀</button>
@@ -423,8 +546,10 @@
     <div class="drawer-backdrop" data-close-drawer></div>
     <div class="drawer-panel">
       <div class="drawer-head">
-        <h3>📚 保存済みノート (PC ⇔ iPad)</h3>
-        <button id="btn-close-notes" class="icon-btn" aria-label="閉じる">✕</button>
+        <h3>保存済みノート (PC ⇔ iPad)</h3>
+        <button id="btn-close-notes" class="icon-btn" aria-label="閉じる">
+          <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <p class="drawer-desc">
         PCで変換して保存したノートを、同じWi-Fi上のiPadから開いて続きを書けます。
@@ -441,8 +566,10 @@
     <div class="modal-backdrop" data-close-modal></div>
     <div class="modal-card">
       <div class="modal-head">
-        <h3>📱 iPad・タブレットで続きを編集</h3>
-        <button id="btn-close-qr" class="icon-btn" aria-label="閉じる">✕</button>
+        <h3>iPad・タブレットで続きを編集</h3>
+        <button id="btn-close-qr" class="icon-btn" aria-label="閉じる">
+          <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
       <div class="qr-body">
         <div id="qr-container" class="qr-box">読み込み中...</div>
@@ -453,9 +580,9 @@
         <ol class="qr-steps">
           <li>PCとiPadを同じWi-Fiに接続します。</li>
           <li>iPadのカメラで上のQRコードを読み取り、Safariで開きます。</li>
-          <li>PCで変換後に「💾 保存」を押すと、iPad側の「📚 ノート一覧」から開いてApple Pencilで追記できます。</li>
+          <li>PCで変換後に「保存」を押すと、iPad側の「ノート一覧」から開いてApple Pencilで追記できます。</li>
         </ol>
-        <p class="qr-note">※接続できない場合はWindowsファイアウォールでPython/ポート8000の通信を許可してください。</p>
+        <p class="qr-note">※接続できない場合はWindowsファイアウォールでポート8000の通信を許可してください。</p>
       </div>
     </div>
   </div>
