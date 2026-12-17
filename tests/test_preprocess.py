@@ -1,4 +1,4 @@
-"""Tests for OpenCV + Sauvola shadow removal, line suppression, and ink extraction."""
+"""Tests for 3x supersampled OpenCV preprocessing, page quad detection, and ink extraction."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import pytest
 from app.pipeline.preprocess import (
     PreprocessOptions,
     QualityMode,
+    detect_page_corners,
     preprocess_image,
     remove_shadow_and_background,
+    warp_page_quad,
 )
 
 
@@ -49,11 +51,10 @@ def make_faint_pencil_shadow_png() -> bytes:
     """Create a low-contrast pencil sketch inside a dark cast shadow."""
     w, h = 640, 480
     paper = np.full((h, w, 3), (235, 238, 240), dtype=np.float32)
-    yy, xx = np.mgrid[0:h, 0:w]
+    _, xx = np.mgrid[0:h, 0:w]
     shadow = 1.0 - 0.50 * (xx / float(w))
     img = np.clip(paper * shadow[:, :, None], 0, 255).astype(np.uint8)
 
-    # Faint graphite curve on the shadowed right side (relative contrast ~45 gray levels)
     pts = np.array([[340, 140], [410, 200], [480, 160], [540, 260]], dtype=np.int32)
     for x, y in zip(range(340, 540), np.linspace(140, 260, 200, dtype=int)):
         bg_val = int(img[y, x, 0])
@@ -65,15 +66,57 @@ def make_faint_pencil_shadow_png() -> bytes:
     return buf.tobytes()
 
 
+def make_desk_bordered_bw_doc_png() -> bytes:
+    """Create a B&W document sheet surrounded by a dark noisy desk border."""
+    w, h = 800, 1000
+    rng = np.random.default_rng(12)
+    # Dark desk with chromatic JPEG-like noise
+    img = rng.integers(15, 42, size=(h, w, 3), dtype=np.uint8)
+    # Bright paper sheet inside
+    pts = np.array([[70, 60], [740, 80], [730, 940], [60, 920]], dtype=np.int32)
+    cv2.fillConvexPoly(img, pts, (220, 224, 226))
+    cv2.putText(img, "Physics Exam Q3", (140, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (28, 28, 32), 4, cv2.LINE_AA)
+    cv2.putText(img, "U = B^2 / 2u", (140, 360), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (28, 28, 32), 3, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    return buf.tobytes()
+
+
 def test_shadow_removal_normalizes_paper_luminance() -> None:
     png_bytes = make_synthetic_note_png()
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     assert bgr is not None
 
-    norm = remove_shadow_and_background(bgr, shadow_strength=70)
+    norm, _ = remove_shadow_and_background(bgr, shadow_strength=70)
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
     assert float(np.median(gray)) > 245.0
+
+
+def test_detect_page_corners_and_warp_removes_dark_desk() -> None:
+    png_bytes = make_desk_bordered_bw_doc_png()
+    arr = np.frombuffer(png_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    assert bgr is not None
+
+    corners, detected = detect_page_corners(bgr)
+    assert detected is True
+    assert len(corners) == 4
+    warped = warp_page_quad(bgr, corners)
+    assert warped.shape[0] > 700 and warped.shape[1] > 550
+    # Dark desk border should be gone
+    assert float(np.median(cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY))) > 200.0
+
+
+def test_auto_monochrome_rejects_desk_chroma_noise() -> None:
+    png_bytes = make_desk_bordered_bw_doc_png()
+    result = preprocess_image(
+        png_bytes,
+        PreprocessOptions(quality_mode="high", color_mode="color", auto_crop=True),
+    )
+    # B&W document must collapse cleanly to a single dark ink color
+    assert len(result.color_layers) == 1
+    assert result.hi_palette == ["#111827"]
 
 
 @pytest.mark.parametrize("quality_mode", ["high", "balanced", "pencil"])
@@ -86,12 +129,14 @@ def test_quality_modes_extract_all_inks_and_drop_speckles(quality_mode: QualityM
         sensitivity=55,
         shadow_strength=70,
         remove_lines=True,
+        auto_crop=False,
         min_speckle=8,
     )
     result = preprocess_image(png_bytes, opts)
 
     assert result.width == 1000
     assert result.height == 750
+    assert result.hi_scale >= 2
     assert int(np.sum(result.ink_mask > 0)) > 1000
     assert result.ink_mask[30, 30] == 0
     assert tuple(result.cleaned_bgr[10, 10].tolist()) == (255, 255, 255)
@@ -99,18 +144,18 @@ def test_quality_modes_extract_all_inks_and_drop_speckles(quality_mode: QualityM
     assert len(result.color_layers) >= 3
 
 
-def test_pencil_mode_hysteresis_recovers_faint_shadowed_strokes() -> None:
+def test_pencil_mode_recovers_faint_shadowed_strokes() -> None:
     png_bytes = make_faint_pencil_shadow_png()
     opts = PreprocessOptions(
         quality_mode="pencil",
         color_mode="monochrome",
         sensitivity=55,
         shadow_strength=70,
+        auto_crop=False,
         min_speckle=4,
     )
     result = preprocess_image(png_bytes, opts)
     ink_pixels = int(np.sum(result.ink_mask > 0))
-    # Should capture the faint pencil strokes cleanly without turning the background noisy
     assert 200 < ink_pixels < 15000
     assert result.ink_mask[20, 20] == 0
     assert result.ink_mask[450, 610] == 0
@@ -120,9 +165,7 @@ def test_remove_lines_clears_ruled_line_pixels_and_keeps_crossings() -> None:
     png_bytes = make_synthetic_note_png()
     without_lines = preprocess_image(
         png_bytes,
-        PreprocessOptions(remove_lines=True, sensitivity=55, shadow_strength=70),
+        PreprocessOptions(remove_lines=True, sensitivity=55, shadow_strength=70, auto_crop=False),
     )
-    # Empty ruled line area is cleanly erased
     assert without_lines.ink_mask[90, 800] == 0
-    # Red rectangle crossing ruled lines stays intact
     assert np.any(without_lines.ink_mask[410:425, 650:700] > 0)

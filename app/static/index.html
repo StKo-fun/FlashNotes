@@ -128,6 +128,7 @@
               <span id="source-filename" class="truncate">image.jpg</span>
               <span id="convert-stats" class="stats-pill">待機中</span>
             </div>
+            <button id="btn-open-crop" type="button" class="btn-mini" title="ページ4隅の切り抜きを調整">4隅調整</button>
           </div>
 
           <!-- Quality Model Preset -->
@@ -153,13 +154,13 @@
           <div class="control-group">
             <label class="group-label">ベクトル化方式</label>
             <div class="segmented" id="engine-group">
-              <button type="button" class="seg-btn active" data-engine="centerline">
-                ストローク線
-                <small>太さ・位置編集◎</small>
+              <button type="button" class="seg-btn active" data-engine="vtracer">
+                高精細ベクター
+                <small>3×超解像・文字◎</small>
               </button>
-              <button type="button" class="seg-btn" data-engine="vtracer">
-                VTracer輪郭
-                <small>ハネ・塗り再現◎</small>
+              <button type="button" class="seg-btn" data-engine="centerline">
+                単線ストローク
+                <small>太ペン図解向け</small>
               </button>
             </div>
           </div>
@@ -190,12 +191,12 @@
 
           <div class="checkbox-list">
             <label class="check-item">
-              <input id="opt-remove-lines" type="checkbox" checked />
-              <span>ノート罫線・方眼線を除去</span>
+              <input id="opt-auto-crop" type="checkbox" checked />
+              <span>自動ページ切り抜き・台形補正</span>
             </label>
             <label class="check-item">
-              <input id="opt-auto-crop" type="checkbox" />
-              <span>自動遠近トリミング</span>
+              <input id="opt-remove-lines" type="checkbox" />
+              <span>ノート罫線・方眼線を除去</span>
             </label>
           </div>
 
@@ -205,10 +206,10 @@
             <div class="tuning-body">
               <div class="control-row">
                 <div class="row-head">
-                  <label for="opt-sensitivity">インク検出感度</label>
-                  <span id="val-sensitivity" class="val-badge">52</span>
+                  <label for="opt-sensitivity">文字・インク検出感度</label>
+                  <span id="val-sensitivity" class="val-badge">50</span>
                 </div>
-                <input id="opt-sensitivity" type="range" min="10" max="95" step="1" value="52" />
+                <input id="opt-sensitivity" type="range" min="10" max="95" step="1" value="50" />
               </div>
 
               <div class="control-row">
@@ -222,28 +223,28 @@
               <div class="control-row">
                 <div class="row-head">
                   <label for="opt-speckle">ノイズ除去 (最小px)</label>
-                  <span id="val-speckle" class="val-badge">6</span>
+                  <span id="val-speckle" class="val-badge">4</span>
                 </div>
-                <input id="opt-speckle" type="range" min="1" max="40" step="1" value="6" />
+                <input id="opt-speckle" type="range" min="1" max="30" step="1" value="4" />
               </div>
 
               <div class="control-row">
                 <div class="row-head">
                   <label for="opt-smoothing">曲線のなめらかさ</label>
-                  <span id="val-smoothing" class="val-badge">1.6</span>
+                  <span id="val-smoothing" class="val-badge">1.4</span>
                 </div>
-                <input id="opt-smoothing" type="range" min="0.5" max="4.5" step="0.1" value="1.6" />
+                <input id="opt-smoothing" type="range" min="0.5" max="4.5" step="0.1" value="1.4" />
               </div>
 
               <div class="control-row">
                 <div class="row-head">
-                  <label for="opt-thickness">抽出太さ補正</label>
+                  <label for="opt-thickness">文字・線の太さ調整</label>
                   <span id="val-thickness" class="val-badge">0</span>
                 </div>
                 <input id="opt-thickness" type="range" min="-3" max="3" step="1" value="0" />
               </div>
 
-              <div id="stroke-scale-row" class="control-row">
+              <div id="stroke-scale-row" class="control-row hidden">
                 <div class="row-head">
                   <label for="opt-stroke-scale">初期線幅倍率</label>
                   <span id="val-stroke-scale" class="val-badge">1.0x</span>
@@ -274,6 +275,7 @@
             <button type="button" class="tab-btn" data-view="split">前後比較</button>
             <button type="button" class="tab-btn" data-view="cleaned">影除去画像</button>
           </div>
+          <button id="btn-sub-crop" type="button" class="btn-mini hidden" title="4隅の範囲を手動調整">4隅トリミング</button>
 
           <div class="paper-controls">
             <label class="inline-label" for="paper-style-select">用紙</label>
@@ -583,6 +585,36 @@
           <li>PCで変換後に「保存」を押すと、iPad側の「ノート一覧」から開いてApple Pencilで追記できます。</li>
         </ol>
         <p class="qr-note">※接続できない場合はWindowsファイアウォールでポート8000の通信を許可してください。</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4-Corner Perspective Crop Modal -->
+  <div id="crop-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="4隅トリミング調整">
+    <div class="modal-backdrop" data-close-crop></div>
+    <div class="modal-card crop-modal-card">
+      <div class="modal-head">
+        <h3>ページ4隅の切り抜き・台形補正</h3>
+        <button id="btn-close-crop" class="icon-btn" aria-label="閉じる">
+          <svg viewBox="0 0 24 24" class="ico"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="crop-stage-wrap">
+        <div id="crop-stage" class="crop-stage">
+          <img id="crop-img" alt="トリミング対象" draggable="false" />
+          <svg id="crop-svg" class="crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+            <polygon id="crop-polygon" points="0,0 100,0 100,100 0,100" />
+            <circle class="crop-handle" data-idx="0" cx="0" cy="0" r="2.6" />
+            <circle class="crop-handle" data-idx="1" cx="100" cy="0" r="2.6" />
+            <circle class="crop-handle" data-idx="2" cx="100" cy="100" r="2.6" />
+            <circle class="crop-handle" data-idx="3" cx="0" cy="100" r="2.6" />
+          </svg>
+        </div>
+      </div>
+      <div class="crop-modal-actions">
+        <button id="btn-crop-auto" type="button" class="btn btn-ghost">自動検出</button>
+        <button id="btn-crop-full" type="button" class="btn btn-ghost">画像全体</button>
+        <button id="btn-crop-apply" type="button" class="btn btn-primary">この範囲で変換</button>
       </div>
     </div>
   </div>

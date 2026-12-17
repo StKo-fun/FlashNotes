@@ -20,6 +20,13 @@ class ServerInfoResponse(BaseModel):
     qr_svg: str
 
 
+class DetectPageResponse(BaseModel):
+    detected: bool
+    corners: list[list[float]]
+    width: int
+    height: int
+
+
 class ConvertResponse(BaseModel):
     svg: str
     width: int
@@ -28,6 +35,8 @@ class ConvertResponse(BaseModel):
     colors: list[str]
     engine: Literal["centerline", "vtracer"]
     preview_cleaned_data_url: str
+    preview_original_data_url: str = ""
+    used_corners: list[list[float]] = Field(default_factory=list)
     processing_ms: float
 
 

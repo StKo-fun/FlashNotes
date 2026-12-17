@@ -1,4 +1,4 @@
-"""Shared SVG path manipulation, color helpers, and document assembly."""
+"""Shared SVG path manipulation, coordinate scaling, color helpers, and document assembly."""
 
 from __future__ import annotations
 
@@ -42,9 +42,9 @@ def _fmt(val: float) -> str:
     return f"{rounded:.2f}".rstrip("0").rstrip(".")
 
 
-def bake_translate_into_path_d(d: str, tx: float, ty: float) -> str:
-    """Shift absolute coordinates in an SVG path `d` string by `(tx, ty)`."""
-    if abs(tx) < 1e-6 and abs(ty) < 1e-6:
+def transform_path_d(d: str, scale: float = 1.0, tx: float = 0.0, ty: float = 0.0) -> str:
+    """Scale coordinates in an SVG path `d` string by `scale` and shift absolute coordinates by `(tx, ty)`."""
+    if abs(scale - 1.0) < 1e-7 and abs(tx) < 1e-6 and abs(ty) < 1e-6:
         return d
 
     tokens = [m.group(0) for m in _TOKEN_RE.finditer(d)]
@@ -76,58 +76,80 @@ def bake_translate_into_path_d(d: str, tx: float, ty: float) -> str:
         idx += arity
 
         if cmd == "M":
-            out.append(f"M{_fmt(nums[0] + tx)} {_fmt(nums[1] + ty)}")
-            cmd = "L"  # Subsequent pairs after M are implicit L
+            out.append(f"M{_fmt(nums[0] * scale + tx)} {_fmt(nums[1] * scale + ty)}")
+            cmd = "L"
             first_command = False
         elif cmd == "m":
             if first_command:
-                out.append(f"m{_fmt(nums[0] + tx)} {_fmt(nums[1] + ty)}")
+                out.append(f"m{_fmt(nums[0] * scale + tx)} {_fmt(nums[1] * scale + ty)}")
             else:
-                out.append(f"m{_fmt(nums[0])} {_fmt(nums[1])}")
+                out.append(f"m{_fmt(nums[0] * scale)} {_fmt(nums[1] * scale)}")
             cmd = "l"
             first_command = False
         elif cmd in ("L", "T"):
-            out.append(f"{cmd}{_fmt(nums[0] + tx)} {_fmt(nums[1] + ty)}")
+            out.append(f"{cmd}{_fmt(nums[0] * scale + tx)} {_fmt(nums[1] * scale + ty)}")
             first_command = False
         elif cmd == "H":
-            out.append(f"H{_fmt(nums[0] + tx)}")
+            out.append(f"H{_fmt(nums[0] * scale + tx)}")
             first_command = False
         elif cmd == "V":
-            out.append(f"V{_fmt(nums[0] + ty)}")
+            out.append(f"V{_fmt(nums[0] * scale + ty)}")
             first_command = False
         elif cmd == "C":
             shifted = [
-                nums[0] + tx,
-                nums[1] + ty,
-                nums[2] + tx,
-                nums[3] + ty,
-                nums[4] + tx,
-                nums[5] + ty,
+                nums[0] * scale + tx,
+                nums[1] * scale + ty,
+                nums[2] * scale + tx,
+                nums[3] * scale + ty,
+                nums[4] * scale + tx,
+                nums[5] * scale + ty,
             ]
             out.append("C" + " ".join(_fmt(v) for v in shifted))
             first_command = False
         elif cmd in ("S", "Q"):
-            shifted = [nums[0] + tx, nums[1] + ty, nums[2] + tx, nums[3] + ty]
+            shifted = [
+                nums[0] * scale + tx,
+                nums[1] * scale + ty,
+                nums[2] * scale + tx,
+                nums[3] * scale + ty,
+            ]
             out.append(cmd + " ".join(_fmt(v) for v in shifted))
             first_command = False
         elif cmd == "A":
             shifted = [
-                nums[0],
-                nums[1],
+                nums[0] * scale,
+                nums[1] * scale,
                 nums[2],
                 nums[3],
                 nums[4],
-                nums[5] + tx,
-                nums[6] + ty,
+                nums[5] * scale + tx,
+                nums[6] * scale + ty,
             ]
             out.append("A" + " ".join(_fmt(v) for v in shifted))
             first_command = False
+        elif cmd == "a":
+            scaled = [
+                nums[0] * scale,
+                nums[1] * scale,
+                nums[2],
+                nums[3],
+                nums[4],
+                nums[5] * scale,
+                nums[6] * scale,
+            ]
+            out.append("a" + " ".join(_fmt(v) for v in scaled))
+            first_command = False
         else:
-            # Relative commands (l, h, v, c, s, q, t, a) remain invariant
-            out.append(cmd + " ".join(_fmt(v) for v in nums))
+            # Relative commands (l, h, v, c, s, q, t) scale with `scale`
+            out.append(cmd + " ".join(_fmt(v * scale) for v in nums))
             first_command = False
 
     return "".join(out)
+
+
+def bake_translate_into_path_d(d: str, tx: float, ty: float) -> str:
+    """Shift absolute coordinates in an SVG path `d` string by `(tx, ty)`."""
+    return transform_path_d(d, scale=1.0, tx=tx, ty=ty)
 
 
 def is_near_white(color_str: str | None, threshold: int = 244) -> bool:

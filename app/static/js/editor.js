@@ -490,6 +490,7 @@ export class VectorEditor {
 
     // Two-finger pinch zoom & pan
     if (this.activePointers.size === 2) {
+      this._finalizeDragGroup(false);
       this.interaction = null;
       this._clearTempOverlayShapes();
       const pts = Array.from(this.activePointers.values());
@@ -663,46 +664,42 @@ export class VectorEditor {
       const dx = svgPt.x - this.interaction.start.x;
       const dy = svgPt.y - this.interaction.start.y;
       const delta = new DOMMatrix().translate(dx, dy);
-      for (const item of this.interaction.items) {
-        const next = delta.multiply(item.startMatrix);
-        item.el.setAttribute("transform", formatMatrix(next));
-      }
+      this.interaction.deltaMatrix = delta;
+      this.interaction.dragGroup.setAttribute("transform", formatMatrix(delta));
       this.interaction.moved = Math.hypot(dx, dy) > 0.5;
-      this._renderOverlay();
+      this._renderOverlayForBox(
+        this._transformBBox(this.interaction.startBBox, delta)
+      );
       return;
     }
 
     if (this.interaction.kind === "scale") {
-      const { anchor, origDist, items } = this.interaction;
+      const { anchor, origDist, startBBox, dragGroup } = this.interaction;
       const curDist = Math.max(8, Math.hypot(svgPt.x - anchor.x, svgPt.y - anchor.y));
       const s = Math.max(0.1, Math.min(10.0, curDist / origDist));
       const delta = new DOMMatrix()
         .translate(anchor.x, anchor.y)
         .scale(s, s)
         .translate(-anchor.x, -anchor.y);
-      for (const item of items) {
-        const next = delta.multiply(item.startMatrix);
-        item.el.setAttribute("transform", formatMatrix(next));
-      }
+      this.interaction.deltaMatrix = delta;
+      dragGroup.setAttribute("transform", formatMatrix(delta));
       this.interaction.moved = true;
-      this._renderOverlay();
+      this._renderOverlayForBox(this._transformBBox(startBBox, delta));
       return;
     }
 
     if (this.interaction.kind === "rotate") {
-      const { center, startAngle, items } = this.interaction;
+      const { center, startAngle, startBBox, dragGroup } = this.interaction;
       const angle = Math.atan2(svgPt.y - center.y, svgPt.x - center.x);
       const deg = ((angle - startAngle) * 180) / Math.PI;
       const delta = new DOMMatrix()
         .translate(center.x, center.y)
         .rotate(deg)
         .translate(-center.x, -center.y);
-      for (const item of items) {
-        const next = delta.multiply(item.startMatrix);
-        item.el.setAttribute("transform", formatMatrix(next));
-      }
+      this.interaction.deltaMatrix = delta;
+      dragGroup.setAttribute("transform", formatMatrix(delta));
       this.interaction.moved = true;
-      this._renderOverlay();
+      this._renderOverlayForBox(this._transformBBox(startBBox, delta));
     }
   }
 
@@ -774,8 +771,11 @@ export class VectorEditor {
       return;
     }
 
-    if ((inter.kind === "move" || inter.kind === "scale" || inter.kind === "rotate") && inter.moved) {
-      this.commitHistory();
+    if (inter.kind === "move" || inter.kind === "scale" || inter.kind === "rotate") {
+      this._finalizeDragGroup(Boolean(inter.moved), inter);
+      if (inter.moved) {
+        this.commitHistory();
+      }
       this._renderOverlay();
     }
   }
@@ -837,15 +837,75 @@ export class VectorEditor {
     }
   }
 
-  _startMoveSelected(svgPt) {
-    const items = Array.from(this.selected).map((el) => ({
+  _createDragGroup() {
+    const startBBox = this._computeSelectionBBox();
+    const dragGroup = document.createElementNS(SVG_NS, "g");
+    dragGroup.setAttribute("id", "active-drag-group");
+
+    // Preserve DOM order so z-order restores cleanly
+    const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
+    const items = ordered.map((el) => ({
       el,
+      parent: el.parentNode,
+      nextSibling: el.nextSibling,
       startMatrix: parseMatrix(el),
     }));
+
+    this.inkLayer.appendChild(dragGroup);
+    for (const item of items) {
+      dragGroup.appendChild(item.el);
+    }
+    return { dragGroup, items, startBBox, deltaMatrix: new DOMMatrix() };
+  }
+
+  _finalizeDragGroup(applyTransform, inter = this.interaction) {
+    if (!inter || !inter.dragGroup) return;
+    const { dragGroup, items, deltaMatrix } = inter;
+    const delta = deltaMatrix || new DOMMatrix();
+
+    for (const item of items) {
+      if (applyTransform) {
+        const next = delta.multiply(item.startMatrix);
+        item.el.setAttribute("transform", formatMatrix(next));
+      }
+      const targetParent = item.parent || this.inkLayer;
+      if (item.nextSibling && item.nextSibling.parentNode === targetParent) {
+        targetParent.insertBefore(item.el, item.nextSibling);
+      } else {
+        targetParent.appendChild(item.el);
+      }
+    }
+    dragGroup.remove();
+  }
+
+  _transformBBox(box, matrix) {
+    if (!box) return null;
+    const pts = [
+      new DOMPoint(box.x, box.y).matrixTransform(matrix),
+      new DOMPoint(box.x + box.width, box.y).matrixTransform(matrix),
+      new DOMPoint(box.x, box.y + box.height).matrixTransform(matrix),
+      new DOMPoint(box.x + box.width, box.y + box.height).matrixTransform(matrix),
+    ];
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return {
+      x: minX,
+      y: minY,
+      width: Math.max(12, maxX - minX),
+      height: Math.max(12, maxY - minY),
+    };
+  }
+
+  _startMoveSelected(svgPt) {
+    const groupData = this._createDragGroup();
     this.interaction = {
       kind: "move",
       start: svgPt,
-      items,
+      ...groupData,
       moved: false,
     };
   }
@@ -853,15 +913,12 @@ export class VectorEditor {
   _startHandleTransform(role, svgPt) {
     const box = this._computeSelectionBBox();
     if (!box) return;
-    const items = Array.from(this.selected).map((el) => ({
-      el,
-      startMatrix: parseMatrix(el),
-    }));
+    const groupData = this._createDragGroup();
 
     if (role === "rotate") {
       const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       const startAngle = Math.atan2(svgPt.y - center.y, svgPt.x - center.x);
-      this.interaction = { kind: "rotate", center, startAngle, items, moved: false };
+      this.interaction = { kind: "rotate", center, startAngle, ...groupData, moved: false };
       return;
     }
 
@@ -874,7 +931,7 @@ export class VectorEditor {
     };
     const anchor = anchors[role] || anchors.nw;
     const origDist = Math.max(8, Math.hypot(svgPt.x - anchor.x, svgPt.y - anchor.y));
-    this.interaction = { kind: "scale", anchor, origDist, items, moved: false };
+    this.interaction = { kind: "scale", anchor, origDist, ...groupData, moved: false };
   }
 
   /* ---------------- Selection Box & Preview Overlay ---------------- */
@@ -935,12 +992,19 @@ export class VectorEditor {
   }
 
   _renderOverlay() {
-    this.overlayLayer.innerHTML = "";
     if (this.selected.size === 0 || !["select", "lasso"].includes(this.tool)) {
+      this.overlayLayer.innerHTML = "";
       return;
     }
     const box = this._computeSelectionBBox();
-    if (!box) return;
+    this._renderOverlayForBox(box);
+  }
+
+  _renderOverlayForBox(box) {
+    this.overlayLayer.innerHTML = "";
+    if (!box || this.selected.size === 0 || !["select", "lasso"].includes(this.tool)) {
+      return;
+    }
 
     const invScale = 1 / this.zoom;
     const sw = 1.5 * invScale;

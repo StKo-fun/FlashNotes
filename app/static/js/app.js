@@ -4,13 +4,16 @@ import { downloadSvg, exportPng, parseImportedSvg, serializeCleanSvg } from "./s
 const state = {
   currentFile: null,
   originalDataUrl: null,
+  croppedOriginalDataUrl: null,
   cleanedDataUrl: null,
   activeView: "svg", // svg | split | cleaned
   currentNoteId: null,
   qualityMode: "high",
-  engine: "centerline",
+  engine: "vtracer",
   colorMode: "color",
   paperStyle: "white",
+  customCorners: null,
+  cropModalCorners: [[0, 0], [1, 0], [1, 1], [0, 1]],
   convertController: null,
   reconvertTimer: null,
   heroDismissed: false,
@@ -113,12 +116,13 @@ function setView(view) {
   }
 
   if (view === "split") {
-    if (!state.originalDataUrl || !state.cleanedDataUrl) {
+    const beforeSrc = state.croppedOriginalDataUrl || state.originalDataUrl;
+    if (!beforeSrc || !state.cleanedDataUrl) {
       showToast("先にノート画像を読み込んで変換してください");
       setView("svg");
       return;
     }
-    $("split-img-before").src = state.originalDataUrl;
+    $("split-img-before").src = beforeSrc;
     $("split-img-after").src = state.cleanedDataUrl;
     compareView.classList.add("hidden");
     splitView.classList.remove("hidden");
@@ -194,9 +198,12 @@ async function handleFileSelected(file) {
 
   state.currentFile = file;
   state.currentNoteId = null;
+  state.customCorners = null;
+  state.croppedOriginalDataUrl = null;
   $("note-title-input").value = file.name.replace(/\.[^.]+$/, "");
   $("source-filename").textContent = file.name;
   $("source-preview-card").classList.remove("hidden");
+  $("btn-sub-crop").classList.remove("hidden");
   $("btn-reconvert").disabled = false;
 
   const reader = new FileReader();
@@ -246,6 +253,9 @@ async function runConversion() {
   formData.append("shadow_strength", $("opt-shadow").value);
   formData.append("remove_lines", String($("opt-remove-lines").checked));
   formData.append("auto_crop", String($("opt-auto-crop").checked));
+  if (state.customCorners && state.customCorners.length === 4) {
+    formData.append("corners", JSON.stringify(state.customCorners));
+  }
   formData.append("min_speckle", $("opt-speckle").value);
   formData.append("thickness_adjust", $("opt-thickness").value);
   formData.append("smoothing", $("opt-smoothing").value);
@@ -264,6 +274,10 @@ async function runConversion() {
     }
     const data = await res.json();
     state.cleanedDataUrl = data.preview_cleaned_data_url;
+    state.croppedOriginalDataUrl = data.preview_original_data_url || state.originalDataUrl;
+    if (Array.isArray(data.used_corners) && data.used_corners.length === 4) {
+      state.cropModalCorners = data.used_corners.map((pt) => [pt[0], pt[1]]);
+    }
     $("convert-stats").textContent = `${data.path_count} paths · ${data.processing_ms}ms`;
 
     const parsed = parseImportedSvg(data.svg);
@@ -275,6 +289,7 @@ async function runConversion() {
     });
     renderDetectedColors(data.colors || []);
     if (state.activeView === "split") {
+      $("split-img-before").src = state.croppedOriginalDataUrl;
       $("split-img-after").src = state.cleanedDataUrl;
     } else if (state.activeView === "cleaned") {
       $("compare-img").src = state.cleanedDataUrl;
@@ -488,6 +503,99 @@ function escapeHtml(text) {
     .replaceAll('"', "&quot;");
 }
 
+/* ---------------- 4-Corner Perspective Crop Modal ---------------- */
+
+function renderCropOverlay() {
+  const pts = state.cropModalCorners;
+  $("crop-polygon").setAttribute(
+    "points",
+    pts.map(([x, y]) => `${(x * 100).toFixed(2)},${(y * 100).toFixed(2)}`).join(" ")
+  );
+  document.querySelectorAll("#crop-svg .crop-handle").forEach((h) => {
+    const idx = Number(h.dataset.idx);
+    const [x, y] = pts[idx] || [0, 0];
+    h.setAttribute("cx", (x * 100).toFixed(2));
+    h.setAttribute("cy", (y * 100).toFixed(2));
+  });
+}
+
+async function detectPageCornersIntoModal() {
+  if (!state.currentFile) return;
+  const fd = new FormData();
+  fd.append("file", state.currentFile);
+  try {
+    const res = await fetch("/api/detect-page", { method: "POST", body: fd });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.corners) && data.corners.length === 4) {
+      state.cropModalCorners = data.corners.map((p) => [p[0], p[1]]);
+      renderCropOverlay();
+    }
+  } catch {
+    // Keep existing corners
+  }
+}
+
+function openCropModal() {
+  if (!state.currentFile || !state.originalDataUrl) {
+    showToast("先に画像を読み込んでください");
+    return;
+  }
+  $("crop-img").src = state.originalDataUrl;
+  $("crop-modal").classList.remove("hidden");
+  renderCropOverlay();
+}
+
+function setupCropModalEvents() {
+  let activeIdx = -1;
+  const svg = $("crop-svg");
+
+  const updateCorner = (clientX, clientY) => {
+    if (activeIdx < 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    state.cropModalCorners[activeIdx] = [nx, ny];
+    renderCropOverlay();
+  };
+
+  svg.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest?.(".crop-handle");
+    if (!handle) return;
+    e.preventDefault();
+    activeIdx = Number(handle.dataset.idx);
+    updateCorner(e.clientX, e.clientY);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (activeIdx >= 0) updateCorner(e.clientX, e.clientY);
+  });
+  window.addEventListener("pointerup", () => {
+    activeIdx = -1;
+  });
+  window.addEventListener("pointercancel", () => {
+    activeIdx = -1;
+  });
+
+  $("btn-open-crop").addEventListener("click", openCropModal);
+  $("btn-sub-crop").addEventListener("click", openCropModal);
+  $("btn-close-crop").addEventListener("click", () => $("crop-modal").classList.add("hidden"));
+  document.querySelectorAll("[data-close-crop]").forEach((el) => {
+    el.addEventListener("click", () => $("crop-modal").classList.add("hidden"));
+  });
+
+  $("btn-crop-auto").addEventListener("click", detectPageCornersIntoModal);
+  $("btn-crop-full").addEventListener("click", () => {
+    state.cropModalCorners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    renderCropOverlay();
+  });
+  $("btn-crop-apply").addEventListener("click", () => {
+    state.customCorners = state.cropModalCorners.map((p) => [p[0], p[1]]);
+    $("crop-modal").classList.add("hidden");
+    runConversion();
+  });
+}
+
 /* ---------------- iPad QR Modal ---------------- */
 
 async function openQrModal() {
@@ -509,6 +617,7 @@ function bindUI() {
   initTheme();
   setupResponsivePanels();
   setupSplitComparisonDrag();
+  setupCropModalEvents();
   updatePenDockIndicator();
 
   // File input & Dropzone

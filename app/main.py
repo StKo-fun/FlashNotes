@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import socket
 import time
 from pathlib import Path
@@ -17,11 +18,18 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app import storage
-from app.pipeline.preprocess import PreprocessOptions, QualityMode, preprocess_image
+from app.pipeline.preprocess import (
+    PreprocessOptions,
+    QualityMode,
+    detect_page_corners,
+    load_image_from_bytes,
+    preprocess_image,
+)
 from app.pipeline.vectorize_stroke import vectorize_centerline
 from app.pipeline.vectorize_vtracer import vectorize_vtracer
 from app.schemas import (
     ConvertResponse,
+    DetectPageResponse,
     HealthResponse,
     NoteCreate,
     NoteDetail,
@@ -32,7 +40,7 @@ from app.schemas import (
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="FlashNotes", version="0.2.0")
+app = FastAPI(title="FlashNotes", version="0.3.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -58,28 +66,49 @@ def _detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def _encode_png_data_url(bgr: np.ndarray) -> str:
+    ok, png_buf = cv2.imencode(".png", bgr)
+    if not ok:
+        raise RuntimeError("Failed to encode PNG preview")
+    b64 = base64.b64encode(png_buf.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def _parse_corners_json(corners_str: str) -> list[list[float]] | None:
+    if not corners_str.strip():
+        return None
+    try:
+        parsed = json.loads(corners_str)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="トリミング座標のJSON形式が不正です。") from exc
+    if not isinstance(parsed, list) or len(parsed) != 4:
+        raise HTTPException(status_code=400, detail="トリミング座標は4点である必要があります。")
+    out: list[list[float]] = []
+    for pt in parsed:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise HTTPException(status_code=400, detail="トリミング座標の各点は [x, y] である必要があります。")
+        out.append([max(0.0, min(1.0, float(pt[0]))), max(0.0, min(1.0, float(pt[1])))])
+    return out
+
+
 def _build_sample_note_png() -> bytes:
     """Generate a realistic photographed notebook page with shadow, ruled lines, and 3-color ink."""
     w, h = 1100, 820
     rng = np.random.default_rng(7)
 
-    # Warm cream paper with subtle sensor grain
     paper = np.full((h, w, 3), (222, 236, 245), dtype=np.float32)
     grain = rng.normal(0.0, 2.2, size=(h, w, 1)).astype(np.float32)
     paper = np.clip(paper + grain, 0, 255)
 
-    # Realistic diagonal cast shadow from phone/hand
     yy, xx = np.mgrid[0:h, 0:w]
     diag = (xx / float(w)) * 0.62 + (yy / float(h)) * 0.38
     shadow = 1.0 - 0.54 * (1.0 / (1.0 + np.exp(-10.0 * (diag - 0.48))))
     img = np.clip(paper * shadow[:, :, None], 0, 255).astype(np.uint8)
 
-    # Faint notebook ruled lines + red margin line
     for y in range(86, h - 40, 56):
         cv2.line(img, (36, y), (w - 36, y), (168, 178, 184), 2, cv2.LINE_AA)
     cv2.line(img, (118, 36), (118, h - 36), (165, 165, 205), 2, cv2.LINE_AA)
 
-    # Black ink: Title, curves, and math diagram
     ink_black = (24, 24, 30)
     cv2.putText(img, "Vector Note #01", (150, 136), cv2.FONT_HERSHEY_SIMPLEX, 1.45, ink_black, 4, cv2.LINE_AA)
     cv2.line(img, (150, 152), (555, 152), ink_black, 4, cv2.LINE_AA)
@@ -90,13 +119,11 @@ def _build_sample_note_png() -> bytes:
     )
     cv2.polylines(img, [wave], False, ink_black, 5, cv2.LINE_AA)
 
-    # Crossing '+' and 'X' shapes to showcase continuous stroke tracing
     cv2.line(img, (170, 360), (260, 360), ink_black, 5, cv2.LINE_AA)
     cv2.line(img, (215, 315), (215, 405), ink_black, 5, cv2.LINE_AA)
     cv2.line(img, (310, 320), (390, 400), ink_black, 5, cv2.LINE_AA)
     cv2.line(img, (390, 320), (310, 400), ink_black, 5, cv2.LINE_AA)
 
-    # Blue ink: Graph axes + curve + annotations inside shadowed side
     ink_blue = (198, 76, 28)
     cv2.arrowedLine(img, (620, 470), (960, 470), ink_blue, 4, cv2.LINE_AA, tipLength=0.04)
     cv2.arrowedLine(img, (660, 520), (660, 210), ink_blue, 4, cv2.LINE_AA, tipLength=0.05)
@@ -107,7 +134,6 @@ def _build_sample_note_png() -> bytes:
     cv2.polylines(img, [parabola], False, ink_blue, 5, cv2.LINE_AA)
     cv2.putText(img, "y = x^2", (775, 255), cv2.FONT_HERSHEY_SIMPLEX, 1.0, ink_blue, 3, cv2.LINE_AA)
 
-    # Red ink: Highlighted callout box & checkmarks in dark shadow
     ink_red = (34, 38, 212)
     cv2.rectangle(img, (165, 475), (515, 655), ink_red, 5, cv2.LINE_AA)
     cv2.putText(img, "Check Point!", (210, 550), cv2.FONT_HERSHEY_SIMPLEX, 1.15, ink_red, 4, cv2.LINE_AA)
@@ -162,21 +188,37 @@ async def sample_note() -> Response:
     return Response(content=png_bytes, media_type="image/png")
 
 
+@app.post("/api/detect-page", response_model=DetectPageResponse)
+async def detect_page(file: UploadFile = File(...)) -> DetectPageResponse:
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="画像ファイルが空です。")
+    try:
+        bgr = load_image_from_bytes(raw_bytes, max_dimension=1600)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"画像の読み込みに失敗しました: {exc}") from exc
+
+    corners, detected = detect_page_corners(bgr)
+    h, w = bgr.shape[:2]
+    return DetectPageResponse(detected=detected, corners=corners, width=w, height=h)
+
+
 @app.post("/api/convert", response_model=ConvertResponse)
 async def convert_note(
     file: UploadFile = File(...),
-    engine: Literal["centerline", "vtracer"] = Form("centerline"),
+    engine: Literal["centerline", "vtracer"] = Form("vtracer"),
     quality_mode: QualityMode = Form("high"),
     color_mode: Literal["color", "monochrome"] = Form("color"),
-    mono_color: str = Form("#1a1a2e"),
+    mono_color: str = Form("#111827"),
     max_colors: int = Form(5),
-    sensitivity: int = Form(52),
+    sensitivity: int = Form(50),
     shadow_strength: int = Form(65),
     remove_lines: bool = Form(False),
-    auto_crop: bool = Form(False),
-    min_speckle: int = Form(6),
+    auto_crop: bool = Form(True),
+    corners: str = Form(""),
+    min_speckle: int = Form(4),
     thickness_adjust: int = Form(0),
-    smoothing: float = Form(1.6),
+    smoothing: float = Form(1.4),
     stroke_scale: float = Form(1.0),
     max_dimension: int = Form(0),
 ) -> ConvertResponse:
@@ -184,6 +226,7 @@ async def convert_note(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="画像ファイルが空です。")
 
+    parsed_corners = _parse_corners_json(corners)
     resolved_max_dim = max(400, min(2800, max_dimension)) if max_dimension > 0 else 0
 
     t0 = time.perf_counter()
@@ -199,6 +242,7 @@ async def convert_note(
         min_speckle=max(1, min(100, min_speckle)),
         thickness_adjust=max(-3, min(3, thickness_adjust)),
         max_dimension=resolved_max_dim,
+        corners=parsed_corners,
     )
 
     try:
@@ -221,11 +265,12 @@ async def convert_note(
             stroke_scale=max(0.4, min(3.0, stroke_scale)),
         )
 
-    ok, png_buf = cv2.imencode(".png", prep.cleaned_bgr)
-    if not ok:
-        raise HTTPException(status_code=500, detail="プレビュー画像の生成に失敗しました。")
-    b64 = base64.b64encode(png_buf.tobytes()).decode("ascii")
-    preview_url = f"data:image/png;base64,{b64}"
+    try:
+        preview_cleaned = _encode_png_data_url(prep.cleaned_bgr)
+        preview_original = _encode_png_data_url(prep.cropped_bgr)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     return ConvertResponse(
@@ -235,7 +280,9 @@ async def convert_note(
         path_count=path_count,
         colors=colors,
         engine=engine,
-        preview_cleaned_data_url=preview_url,
+        preview_cleaned_data_url=preview_cleaned,
+        preview_original_data_url=preview_original,
+        used_corners=prep.used_corners,
         processing_ms=elapsed_ms,
     )
 

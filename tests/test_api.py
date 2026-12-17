@@ -1,7 +1,8 @@
-"""FastAPI endpoint tests for conversion, sample-note, server-info QR, and saved notes CRUD."""
+"""FastAPI endpoint tests for conversion, detect-page, sample-note, QR, and notes CRUD."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app import storage
 from app.main import app
-from tests.test_preprocess import make_synthetic_note_png
+from tests.test_preprocess import make_desk_bordered_bw_doc_png, make_synthetic_note_png
 
 
 @pytest.fixture()
@@ -40,7 +41,37 @@ def test_server_info_returns_qr_svg(client: TestClient) -> None:
     assert "<path" in data["qr_svg"]
 
 
-@pytest.mark.parametrize("engine", ["centerline", "vtracer"])
+def test_detect_page_endpoint(client: TestClient) -> None:
+    png_bytes = make_desk_bordered_bw_doc_png()
+    res = client.post(
+        "/api/detect-page",
+        files={"file": ("exam.png", png_bytes, "image/png")},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["detected"] is True
+    assert len(data["corners"]) == 4
+
+
+def test_convert_with_custom_corners(client: TestClient) -> None:
+    png_bytes = make_desk_bordered_bw_doc_png()
+    custom_corners = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]
+    res = client.post(
+        "/api/convert",
+        files={"file": ("exam.png", png_bytes, "image/png")},
+        data={
+            "engine": "vtracer",
+            "corners": json.dumps(custom_corners),
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["used_corners"] == custom_corners
+    assert payload["preview_original_data_url"].startswith("data:image/png;base64,")
+    assert payload["path_count"] >= 2
+
+
+@pytest.mark.parametrize("engine", ["vtracer", "centerline"])
 def test_sample_note_converts_cleanly(client: TestClient, engine: str) -> None:
     sample_res = client.get("/api/sample-note")
     assert sample_res.status_code == 200
@@ -65,7 +96,7 @@ def test_sample_note_converts_cleanly(client: TestClient, engine: str) -> None:
     assert payload["svg"].startswith("<?xml")
 
 
-@pytest.mark.parametrize("engine", ["centerline", "vtracer"])
+@pytest.mark.parametrize("engine", ["vtracer", "centerline"])
 def test_convert_endpoint(client: TestClient, engine: str) -> None:
     png_bytes = make_synthetic_note_png(800, 600)
     res = client.post(
@@ -76,6 +107,7 @@ def test_convert_endpoint(client: TestClient, engine: str) -> None:
             "engine": engine,
             "color_mode": "color",
             "remove_lines": "true",
+            "auto_crop": "false",
             "sensitivity": "55",
         },
     )
@@ -87,6 +119,7 @@ def test_convert_endpoint(client: TestClient, engine: str) -> None:
     assert payload["path_count"] >= 3
     assert payload["svg"].startswith("<?xml")
     assert payload["preview_cleaned_data_url"].startswith("data:image/png;base64,")
+    assert payload["preview_original_data_url"].startswith("data:image/png;base64,")
 
 
 def test_notes_crud_lifecycle(client: TestClient) -> None:
