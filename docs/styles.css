@@ -953,6 +953,35 @@ input[type="color"] {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+.canvas-stage.ink-passthrough #ink-layer {
+  pointer-events: none;
+}
+
+.wet-ink-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+  will-change: contents;
+}
+
+.eraser-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 50%;
+  border: 1.8px solid #f43f5e;
+  background: rgba(244, 63, 94, 0.14);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.68);
+  pointer-events: none;
+  z-index: 8;
+  will-change: transform;
 }
 
 .viewport-transform {
@@ -1001,6 +1030,8 @@ input[type="color"] {
 
 #editor-svg {
   display: block;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
 }
 
 /* Split Comparison */
@@ -1201,7 +1232,75 @@ input[type="color"] {
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ---------------- Bottom Floating Glass Tool Dock ---------------- */
+/* ---------------- Bottom Floating Glass Tool Dock & Eraser Bar ---------------- */
+
+.eraser-quick-bar {
+  position: absolute;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 58px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  background: var(--surface);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  border-radius: 999px;
+  padding: 5px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 16px);
+  touch-action: manipulation;
+}
+
+.eraser-bar-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.eraser-presets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.eraser-preset-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.eraser-preset-btn:hover {
+  background: var(--surface-hover);
+}
+
+.eraser-preset-btn.active {
+  border-color: #f43f5e;
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.preset-dot {
+  display: block;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.eraser-quick-bar input[type="range"] {
+  width: 96px;
+  margin: 0;
+}
 
 .tool-dock {
   position: absolute;
@@ -1839,7 +1938,7 @@ input[type="color"] {
 
 .toast {
   position: fixed;
-  bottom: 74px;
+  bottom: 118px;
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100vw - 24px);
@@ -1945,6 +2044,17 @@ input[type="color"] {
   .tab-btn {
     padding: 4px 7px;
     font-size: 11px;
+  }
+  .eraser-quick-bar {
+    bottom: calc(max(8px, env(safe-area-inset-bottom)) + 52px);
+    padding: 4px 9px;
+    gap: 6px;
+  }
+  .eraser-bar-lbl {
+    display: none;
+  }
+  .eraser-quick-bar input[type="range"] {
+    width: 78px;
   }
   .tool-dock {
     bottom: max(8px, env(safe-area-inset-bottom));

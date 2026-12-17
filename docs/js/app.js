@@ -60,6 +60,7 @@ const state = {
   cloudAutoSaveTimer: null,
   heroDismissed: false,
   pendingInsertIndex: 1,
+  currentPageDirty: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -98,7 +99,7 @@ const editor = new VectorEditor({
     $("btn-zoom-reset").textContent = `${Math.round(zoom * 100)}%`;
   },
   onContentChange: () => {
-    syncCurrentPageFromEditor();
+    state.currentPageDirty = true;
     updateEmptyHeroVisibility();
     scheduleDraftAndCloudSync();
   },
@@ -115,7 +116,8 @@ function getCurrentPage() {
   return state.pages[state.currentPageIndex];
 }
 
-function syncCurrentPageFromEditor() {
+function syncCurrentPageFromEditor({ force = false } = {}) {
+  if (!force && !state.currentPageDirty) return;
   const page = state.pages[state.currentPageIndex];
   if (!page) return;
   const snap = editor.getPageSnapshot();
@@ -125,6 +127,7 @@ function syncCurrentPageFromEditor() {
   page.engine = snap.engine;
   page.history = snap.history;
   page.historyIdx = snap.historyIdx;
+  state.currentPageDirty = false;
 }
 
 function updatePageNavUi() {
@@ -159,6 +162,7 @@ function switchToPage(targetIdx, { saveCurrent = true } = {}) {
   state.currentPageIndex = idx;
   const page = state.pages[idx];
   editor.loadPageSnapshot(page, { resetZoom: true });
+  state.currentPageDirty = false;
   setPaperStyle(page.paperStyle || "white", { skipSync: true });
   if (state.activeView !== "svg") {
     setView("svg");
@@ -563,6 +567,25 @@ function updateToolButtons(activeTool) {
   document.querySelectorAll(".tool-btn[data-tool]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tool === activeTool);
   });
+  const quickBar = $("eraser-quick-bar");
+  if (quickBar) {
+    quickBar.classList.toggle("hidden", activeTool !== "eraser");
+  }
+}
+
+function applyEraserSize(rawSize, { persist = true } = {}) {
+  const val = editor.setEraserSize(rawSize);
+  const label = `${val}px`;
+  if ($("dock-eraser-size")) $("dock-eraser-size").value = String(val);
+  if ($("insp-eraser-size")) $("insp-eraser-size").value = String(val);
+  if ($("val-dock-eraser")) $("val-dock-eraser").textContent = label;
+  if ($("val-insp-eraser")) $("val-insp-eraser").textContent = label;
+  document.querySelectorAll("#eraser-presets .eraser-preset-btn").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.size) === val);
+  });
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEYS.eraserSize, String(val)); } catch {}
+  }
 }
 
 function updateInspector(selected) {
@@ -829,19 +852,42 @@ function serializeNotebookJson() {
 
 function scheduleDraftAndCloudSync() {
   clearTimeout(state.draftTimer);
-  state.draftTimer = setTimeout(() => {
-    saveActiveDraftBuffer({
-      notebook: serializeNotebookJson(),
-      currentPageIndex: state.currentPageIndex,
-      currentDriveFileId: state.currentDriveFileId,
-    });
-  }, 500);
+  const runIdleSave = () => {
+    if (editor.isInteracting()) {
+      clearTimeout(state.draftTimer);
+      state.draftTimer = setTimeout(scheduleDraftAttempt, 1200);
+      return;
+    }
+    const task = () => {
+      if (editor.isInteracting()) {
+        clearTimeout(state.draftTimer);
+        state.draftTimer = setTimeout(scheduleDraftAttempt, 1200);
+        return;
+      }
+      saveActiveDraftBuffer({
+        notebook: serializeNotebookJson(),
+        currentPageIndex: state.currentPageIndex,
+        currentDriveFileId: state.currentDriveFileId,
+      });
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(task, { timeout: 1500 });
+    } else {
+      task();
+    }
+  };
+  const scheduleDraftAttempt = runIdleSave;
+  state.draftTimer = setTimeout(runIdleSave, 1600);
 
   if (drive.isConnected() && state.currentDriveFileId) {
     clearTimeout(state.cloudAutoSaveTimer);
     state.cloudAutoSaveTimer = setTimeout(() => {
+      if (editor.isInteracting()) {
+        scheduleDraftAndCloudSync();
+        return;
+      }
       saveCurrentNotebookToDrive({ silent: true, forceNew: false }).catch(() => {});
-    }, 2200);
+    }, 2800);
   }
 }
 
@@ -1367,6 +1413,17 @@ async function initApp() {
   $("btn-zoom-out").addEventListener("click", () => editor.setZoom(editor.zoom * 0.82));
   $("btn-zoom-reset").addEventListener("click", () => editor.setZoom(1.0));
   $("btn-zoom-fit").addEventListener("click", () => editor.fitToScreen());
+
+  // Eraser Size (saved preference + synced sliders/presets/steppers)
+  const savedEraser = parseInt(localStorage.getItem(STORAGE_KEYS.eraserSize) || "20", 10);
+  applyEraserSize(Number.isNaN(savedEraser) ? 20 : savedEraser, { persist: false });
+  $("dock-eraser-size").addEventListener("input", (e) => applyEraserSize(e.target.value));
+  $("insp-eraser-size").addEventListener("input", (e) => applyEraserSize(e.target.value));
+  $("btn-eraser-minus").addEventListener("click", () => applyEraserSize(editor.eraserSize - 4));
+  $("btn-eraser-plus").addEventListener("click", () => applyEraserSize(editor.eraserSize + 4));
+  document.querySelectorAll("#eraser-presets .eraser-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyEraserSize(btn.dataset.size));
+  });
 
   // Tool Dock
   document.querySelectorAll(".tool-btn[data-tool]").forEach((btn) => {

@@ -1,12 +1,20 @@
 /**
- * Interactive iPad/Apple Pencil-ready SVG Vector Editor with multi-page snapshot support.
- * Supports freehand pen/marker drawing, lasso/marquee/tap selection,
- * move/scale/rotate via DOMMatrix, stroke width/color/opacity editing,
- * eraser, pinch-zoom & pan, palm rejection, and 50-step Undo/Redo per page.
+ * Interactive 120fps Apple Pencil / Stylus / Touch / Desktop SVG Vector Editor.
+ * - Hardware-priority Apple Pencil palm rejection (active pen preempts resting palms & gestures)
+ * - 240Hz coalesced samples rendered on an isolated HiDPI wet-ink <canvas> (zero SVG re-rasterization)
+ * - Velocity-stabilized variable-width calligraphy outline generator + crisp uniform strokes
+ * - O(1) Command-based Undo/Redo history & cached spatial bounding boxes (no layout thrash)
+ * - Adjustable swept-capsule eraser (4..100px) with live circular cursor & geometry hit-testing
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_HISTORY = 50;
+const PALM_COOLDOWN_MS = 320;
+const STALE_TOUCH_MS = 8000;
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
 
 function parseMatrix(el) {
   const attr = el.getAttribute("transform");
@@ -23,27 +31,60 @@ function formatMatrix(m) {
   return `matrix(${r(m.a)} ${r(m.b)} ${r(m.c)} ${r(m.d)} ${r(m.e)} ${r(m.f)})`;
 }
 
-function getSvgBBoxInRoot(el, svgEl) {
-  const bbox = el.getBBox();
-  const ctm = el.getCTM();
-  const svgCtm = svgEl.getCTM();
-  if (!ctm || !svgCtm) {
-    return { x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height };
+function transformBBoxLocal(bbox, matrix, pad = 0) {
+  if (!matrix || matrix.isIdentity) {
+    return {
+      x: bbox.x - pad,
+      y: bbox.y - pad,
+      width: bbox.width + pad * 2,
+      height: bbox.height + pad * 2,
+    };
   }
-  const rel = svgCtm.inverse().multiply(ctm);
+  const x0 = bbox.x;
+  const y0 = bbox.y;
+  const x1 = bbox.x + bbox.width;
+  const y1 = bbox.y + bbox.height;
   const corners = [
-    new DOMPoint(bbox.x, bbox.y).matrixTransform(rel),
-    new DOMPoint(bbox.x + bbox.width, bbox.y).matrixTransform(rel),
-    new DOMPoint(bbox.x, bbox.y + bbox.height).matrixTransform(rel),
-    new DOMPoint(bbox.x + bbox.width, bbox.y + bbox.height).matrixTransform(rel),
+    new DOMPoint(x0, y0).matrixTransform(matrix),
+    new DOMPoint(x1, y0).matrixTransform(matrix),
+    new DOMPoint(x0, y1).matrixTransform(matrix),
+    new DOMPoint(x1, y1).matrixTransform(matrix),
   ];
-  const xs = corners.map((p) => p.x);
-  const ys = corners.map((p) => p.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const c of corners) {
+    if (c.x < minX) minX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y > maxY) maxY = c.y;
+  }
+  return {
+    x: minX - pad,
+    y: minY - pad,
+    width: maxX - minX + pad * 2,
+    height: maxY - minY + pad * 2,
+  };
+}
+
+function distSqPointToAABB(px, py, box) {
+  const dx = px < box.minX ? box.minX - px : px > box.maxX ? px - box.maxX : 0;
+  const dy = py < box.minY ? box.minY - py : py > box.maxY ? py - box.maxY : 0;
+  return dx * dx + dy * dy;
+}
+
+function distSqSegToAABB(ax, ay, bx, by, box) {
+  // Fast conservative check via bounding box + 3 sample points; sufficient & exact enough after segment bbox prune
+  const sMinX = Math.min(ax, bx);
+  const sMaxX = Math.max(ax, bx);
+  const sMinY = Math.min(ay, by);
+  const sMaxY = Math.max(ay, by);
+  const dx = sMaxX < box.minX ? box.minX - sMaxX : sMinX > box.maxX ? sMinX - box.maxX : 0;
+  const dy = sMaxY < box.minY ? box.minY - sMaxY : sMinY > box.maxY ? sMinY - box.maxY : 0;
+  return Math.min(
+    dx * dx + dy * dy,
+    distSqPointToAABB(ax, ay, box),
+    distSqPointToAABB(bx, by, box),
+    distSqPointToAABB((ax + bx) * 0.5, (ay + by) * 0.5, box)
+  );
 }
 
 function pointInPolygon(pt, polygon) {
@@ -61,33 +102,197 @@ function pointInPolygon(pt, polygon) {
   return inside;
 }
 
+function simplifyStrokePoints(points, eps) {
+  if (points.length <= 3 || eps <= 0) return points;
+  const epsSq = eps * eps;
+  const rdp = (arr, start, end, out) => {
+    const a = arr[start];
+    const b = arr[end];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    let maxDSq = -1;
+    let idx = start;
+    for (let i = start + 1; i < end; i++) {
+      const p = arr[i];
+      let dSq;
+      if (lenSq < 1e-8) {
+        dSq = (p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y);
+      } else {
+        const cross = dy * p.x - dx * p.y + b.x * a.y - b.y * a.x;
+        dSq = (cross * cross) / lenSq;
+      }
+      if (dSq > maxDSq) {
+        maxDSq = dSq;
+        idx = i;
+      }
+    }
+    if (maxDSq > epsSq) {
+      rdp(arr, start, idx, out);
+      rdp(arr, idx, end, out);
+    } else {
+      out.push(b);
+    }
+  };
+  const out = [points[0]];
+  rdp(points, 0, points.length - 1, out);
+  return out;
+}
+
 function pointsToSmoothSvgD(points) {
   if (points.length === 0) return "";
   if (points.length === 1) {
     const p = points[0];
-    return `M${p.x.toFixed(1)} ${p.y.toFixed(1)} L${(p.x + 0.1).toFixed(1)} ${p.y.toFixed(1)}`;
+    return `M${p.x.toFixed(2)} ${p.y.toFixed(2)} L${(p.x + 0.1).toFixed(2)} ${p.y.toFixed(2)}`;
   }
   if (points.length === 2) {
-    return `M${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)} L${points[1].x.toFixed(1)} ${points[1].y.toFixed(1)}`;
+    return `M${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)} L${points[1].x.toFixed(2)} ${points[1].y.toFixed(2)}`;
   }
-  const parts = [`M${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`];
+  const parts = [`M${points[0].x.toFixed(2)} ${points[0].y.toFixed(2)}`];
   for (let i = 1; i < points.length - 1; i++) {
-    const midX = (points[i].x + points[i + 1].x) / 2;
-    const midY = (points[i].y + points[i + 1].y) / 2;
-    parts.push(`Q${points[i].x.toFixed(1)} ${points[i].y.toFixed(1)} ${midX.toFixed(1)} ${midY.toFixed(1)}`);
+    const midX = (points[i].x + points[i + 1].x) * 0.5;
+    const midY = (points[i].y + points[i + 1].y) * 0.5;
+    parts.push(`Q${points[i].x.toFixed(2)} ${points[i].y.toFixed(2)} ${midX.toFixed(2)} ${midY.toFixed(2)}`);
   }
   const last = points[points.length - 1];
-  parts.push(`L${last.x.toFixed(1)} ${last.y.toFixed(1)}`);
+  parts.push(`L${last.x.toFixed(2)} ${last.y.toFixed(2)}`);
+  return parts.join(" ");
+}
+
+function radiusForPressure(baseWidth, pressure) {
+  const p = clamp(pressure > 0 ? pressure : 0.5, 0.05, 1.0);
+  return Math.max(0.35, baseWidth * 0.5 * (0.42 + 0.95 * Math.pow(p, 0.85)));
+}
+
+function buildPressureOutlineSvgD(points, baseWidth) {
+  if (!points || points.length === 0) return "";
+  const f2 = (v) => (Math.round(v * 100) / 100).toString();
+  if (points.length === 1) {
+    const p = points[0];
+    const r = radiusForPressure(baseWidth, p.p);
+    return `M${f2(p.x - r)} ${f2(p.y)} A${f2(r)} ${f2(r)} 0 1 0 ${f2(p.x + r)} ${f2(p.y)} A${f2(r)} ${f2(r)} 0 1 0 ${f2(p.x - r)} ${f2(p.y)} Z`;
+  }
+
+  const n = points.length;
+  const radii = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    radii[i] = radiusForPressure(baseWidth, points[i].p);
+  }
+  // Rate-limit radius deltas along segments so rapid lifts/taps never bulge unnaturally
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 1; i < n; i++) {
+      const seg = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+      const maxD = Math.max(0.15, seg * 0.42);
+      if (radii[i] - radii[i - 1] > maxD) radii[i] = radii[i - 1] + maxD;
+      else if (radii[i - 1] - radii[i] > maxD) radii[i] = radii[i - 1] - maxD;
+    }
+    for (let i = n - 2; i >= 0; i--) {
+      const seg = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+      const maxD = Math.max(0.15, seg * 0.42);
+      if (radii[i] - radii[i + 1] > maxD) radii[i] = radii[i + 1] + maxD;
+    }
+  }
+
+  const left = [];
+  const right = [];
+  let prevTx = 1;
+  let prevTy = 0;
+  for (let i = 0; i < n; i++) {
+    const pPrev = points[Math.max(0, i - 1)];
+    const pNext = points[Math.min(n - 1, i + 1)];
+    let tx = pNext.x - pPrev.x;
+    let ty = pNext.y - pPrev.y;
+    const len = Math.hypot(tx, ty);
+    if (len > 1e-4) {
+      tx /= len;
+      ty /= len;
+      prevTx = tx;
+      prevTy = ty;
+    } else {
+      tx = prevTx;
+      ty = prevTy;
+    }
+    const nx = -ty;
+    const ny = tx;
+    const r = radii[i];
+    left.push({ x: points[i].x + nx * r, y: points[i].y + ny * r });
+    right.push({ x: points[i].x - nx * r, y: points[i].y - ny * r });
+  }
+
+  // Forward left envelope
+  const parts = [`M${f2(left[0].x)} ${f2(left[0].y)}`];
+  for (let i = 1; i < left.length - 1; i++) {
+    const mx = (left[i].x + left[i + 1].x) * 0.5;
+    const my = (left[i].y + left[i + 1].y) * 0.5;
+    parts.push(`Q${f2(left[i].x)} ${f2(left[i].y)} ${f2(mx)} ${f2(my)}`);
+  }
+  const lLast = left[left.length - 1];
+  const rLast = right[right.length - 1];
+  const rEnd = radii[n - 1];
+  parts.push(`L${f2(lLast.x)} ${f2(lLast.y)}`);
+
+  // Semicircle round endcap at stroke end
+  const endDir = (() => {
+    const dx = points[n - 1].x - points[Math.max(0, n - 2)].x;
+    const dy = points[n - 1].y - points[Math.max(0, n - 2)].y;
+    const l = Math.hypot(dx, dy) || 1;
+    return { x: dx / l, y: dy / l };
+  })();
+  const endTip = {
+    x: points[n - 1].x + endDir.x * rEnd * 1.15,
+    y: points[n - 1].y + endDir.y * rEnd * 1.15,
+  };
+  parts.push(`Q${f2(lLast.x + endDir.x * rEnd)} ${f2(lLast.y + endDir.y * rEnd)} ${f2(endTip.x)} ${f2(endTip.y)}`);
+  parts.push(`Q${f2(rLast.x + endDir.x * rEnd)} ${f2(rLast.y + endDir.y * rEnd)} ${f2(rLast.x)} ${f2(rLast.y)}`);
+
+  // Backward right envelope
+  for (let i = right.length - 2; i >= 1; i--) {
+    const mx = (right[i].x + right[i - 1].x) * 0.5;
+    const my = (right[i].y + right[i - 1].y) * 0.5;
+    parts.push(`Q${f2(right[i].x)} ${f2(right[i].y)} ${f2(mx)} ${f2(my)}`);
+  }
+  const rFirst = right[0];
+  const lFirst = left[0];
+  const rStart = radii[0];
+  parts.push(`L${f2(rFirst.x)} ${f2(rFirst.y)}`);
+
+  // Semicircle round endcap at stroke start
+  const startDir = (() => {
+    const dx = points[0].x - points[Math.min(n - 1, 1)].x;
+    const dy = points[0].y - points[Math.min(n - 1, 1)].y;
+    const l = Math.hypot(dx, dy) || 1;
+    return { x: dx / l, y: dy / l };
+  })();
+  const startTip = {
+    x: points[0].x + startDir.x * rStart * 1.15,
+    y: points[0].y + startDir.y * rStart * 1.15,
+  };
+  parts.push(`Q${f2(rFirst.x + startDir.x * rStart)} ${f2(rFirst.y + startDir.y * rStart)} ${f2(startTip.x)} ${f2(startTip.y)}`);
+  parts.push(`Q${f2(lFirst.x + startDir.x * rStart)} ${f2(lFirst.y + startDir.y * rStart)} ${f2(lFirst.x)} ${f2(lFirst.y)}`);
+  parts.push("Z");
   return parts.join(" ");
 }
 
 export class VectorEditor {
-  constructor({ stageEl, viewportEl, svgEl, onSelectionChange, onHistoryChange, onZoomChange, onContentChange }) {
+  constructor({
+    stageEl,
+    viewportEl,
+    svgEl,
+    wetCanvasEl = null,
+    eraserCursorEl = null,
+    onSelectionChange,
+    onHistoryChange,
+    onZoomChange,
+    onContentChange,
+  }) {
     this.stageEl = stageEl;
     this.viewportEl = viewportEl;
     this.svgEl = svgEl;
     this.inkLayer = svgEl.querySelector("#ink-layer");
     this.overlayLayer = svgEl.querySelector("#editor-overlay");
+    this.wetCanvasEl = wetCanvasEl || stageEl.querySelector("#wet-ink-canvas");
+    this.wetCtx = this.wetCanvasEl ? this.wetCanvasEl.getContext("2d") : null;
+    this.eraserCursorEl = eraserCursorEl || stageEl.querySelector("#eraser-cursor");
 
     this.onSelectionChange = onSelectionChange || (() => {});
     this.onHistoryChange = onHistoryChange || (() => {});
@@ -99,10 +304,13 @@ export class VectorEditor {
     this.zoom = 1;
     this.panX = 24;
     this.panY = 24;
+    this._stageRect = null;
+    this._canvasDpr = 1;
 
     this.tool = "select"; // select | lasso | pen | marker | eraser | pan
     this.pencilOnly = false;
     this.usePressure = true;
+    this.eraserSize = 20;
     this.penStyle = {
       color: "#1a1a2e",
       width: 3.0,
@@ -110,32 +318,102 @@ export class VectorEditor {
     };
 
     this.selected = new Set();
-    this.history = [];
+    this.cmdHistory = [];
     this.historyIdx = -1;
     this.idCounter = 1;
 
-    this.activePointers = new Map();
+    // Separated pointer state: Apple Pencil unconditionally preempts resting touch palms
+    this.activePenId = null;
+    this.lastPenUpTime = 0;
+    this.touchPointers = new Map();
+    this.mousePointerActive = false;
     this.pinchState = null;
     this.interaction = null;
     this.spacePressed = false;
 
+    this._bboxCache = new Map();
+    this._pressureData = new WeakMap();
+
     this._bindEvents();
+    this._syncStageMetrics();
     this.resetHistory();
     this.fitToScreen();
   }
 
+  _syncStageMetrics() {
+    const rect = this.stageEl.getBoundingClientRect();
+    this._stageRect = rect;
+    if (this.wetCanvasEl && rect.width > 0 && rect.height > 0) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const targetW = Math.max(1, Math.round(rect.width * dpr));
+      const targetH = Math.max(1, Math.round(rect.height * dpr));
+      if (this.wetCanvasEl.width !== targetW || this.wetCanvasEl.height !== targetH || this._canvasDpr !== dpr) {
+        this.wetCanvasEl.width = targetW;
+        this.wetCanvasEl.height = targetH;
+        this._canvasDpr = dpr;
+        if (this.wetCtx) {
+          this.wetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+      }
+    }
+  }
+
+  _clearWetCanvas() {
+    if (!this.wetCtx || !this.wetCanvasEl) return;
+    this.wetCtx.save();
+    this.wetCtx.setTransform(1, 0, 0, 1, 0, 0);
+    this.wetCtx.clearRect(0, 0, this.wetCanvasEl.width, this.wetCanvasEl.height);
+    this.wetCtx.restore();
+  }
+
   _bindEvents() {
+    if (typeof ResizeObserver !== "undefined") {
+      this._resizeObs = new ResizeObserver(() => this._syncStageMetrics());
+      this._resizeObs.observe(this.stageEl);
+    }
+
     this.stageEl.addEventListener("pointerdown", (e) => this._onPointerDown(e));
     this.stageEl.addEventListener("dblclick", (e) => this._onDoubleClick(e));
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
-    window.addEventListener("pointercancel", (e) => this._onPointerUp(e));
+    window.addEventListener("pointercancel", (e) => this._onPointerCancel(e));
+    this.stageEl.addEventListener("lostpointercapture", (e) => this._onPointerCancel(e));
+    this.stageEl.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "touch" && !this.interaction) {
+        this._hideEraserCursor();
+      }
+    });
+
+    // Block iPadOS Scribble / long-press callout / native pan delays inside canvas stage
+    const blockTouchDefault = (e) => {
+      if (e.target.closest?.(".tool-dock, .eraser-quick-bar, .empty-hero, button, input, select")) return;
+      if (e.cancelable) e.preventDefault();
+    };
+    this.stageEl.addEventListener("touchstart", blockTouchDefault, { passive: false });
+    this.stageEl.addEventListener("touchmove", blockTouchDefault, { passive: false });
+    this.stageEl.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    const clearAllInputs = () => {
+      this.touchPointers.clear();
+      this.pinchState = null;
+      this.mousePointerActive = false;
+      if (this.activePenId !== null || this.interaction) {
+        this._cancelActiveInteraction();
+      }
+      this.activePenId = null;
+      this._hideEraserCursor();
+    };
+    window.addEventListener("blur", clearAllInputs);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearAllInputs();
+    });
 
     this.stageEl.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
-        const rect = this.stageEl.getBoundingClientRect();
+        this._syncStageMetrics();
+        const rect = this._stageRect;
         const cx = e.clientX - rect.left;
         const cy = e.clientY - rect.top;
         if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
@@ -181,10 +459,21 @@ export class VectorEditor {
     });
   }
 
+  isInteracting() {
+    return Boolean(this.interaction || this.pinchState || this.activePenId !== null);
+  }
+
   setTool(tool) {
     this.tool = tool;
+    this.stageEl.classList.toggle("ink-passthrough", tool !== "select");
     this.stageEl.style.cursor =
-      tool === "pan" ? "grab" : tool === "pen" || tool === "marker" ? "crosshair" : "default";
+      tool === "pan" ? "grab"
+      : tool === "pen" || tool === "marker" ? "crosshair"
+      : tool === "eraser" ? "none"
+      : "default";
+    if (tool !== "eraser") {
+      this._hideEraserCursor();
+    }
     this._renderOverlay();
   }
 
@@ -194,6 +483,39 @@ export class VectorEditor {
 
   setUsePressure(enabled) {
     this.usePressure = Boolean(enabled);
+  }
+
+  setEraserSize(sizePx) {
+    const val = Math.round(clamp(Number(sizePx) || 20, 4, 100));
+    this.eraserSize = val;
+    if (this.eraserCursorEl && !this.eraserCursorEl.classList.contains("hidden")) {
+      this.eraserCursorEl.style.width = `${val}px`;
+      this.eraserCursorEl.style.height = `${val}px`;
+    }
+    return val;
+  }
+
+  _updateEraserCursor(clientX, clientY) {
+    if (!this.eraserCursorEl || this.tool !== "eraser") return;
+    const rect = this._stageRect || this.stageEl.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    if (sx < -20 || sy < -20 || sx > rect.width + 20 || sy > rect.height + 20) {
+      this._hideEraserCursor();
+      return;
+    }
+    const sz = this.eraserSize;
+    const r = sz * 0.5;
+    this.eraserCursorEl.style.width = `${sz}px`;
+    this.eraserCursorEl.style.height = `${sz}px`;
+    this.eraserCursorEl.style.transform = `translate(${(sx - r).toFixed(1)}px, ${(sy - r).toFixed(1)}px)`;
+    this.eraserCursorEl.classList.remove("hidden");
+  }
+
+  _hideEraserCursor() {
+    if (this.eraserCursorEl) {
+      this.eraserCursorEl.classList.add("hidden");
+    }
   }
 
   setDimensions(width, height) {
@@ -208,6 +530,7 @@ export class VectorEditor {
     this.setDimensions(width, height);
     this.inkLayer.setAttribute("data-engine", engine);
     this.inkLayer.innerHTML = inkHtml;
+    this._bboxCache.clear();
     this.selected.clear();
     this._renderOverlay();
     this.resetHistory();
@@ -224,26 +547,24 @@ export class VectorEditor {
       height: this.height,
       inkHtml: this.inkLayer.innerHTML,
       engine: this.inkLayer.getAttribute("data-engine") || "drawn",
-      history: [...this.history],
-      historyIdx: this.historyIdx,
+      history: [],
+      historyIdx: 0,
     };
   }
 
   loadPageSnapshot(snapshot, { resetZoom = true } = {}) {
     if (!snapshot) return;
+    this._clearWetCanvas();
+    this.interaction = null;
+    this.pinchState = null;
+    this.activePenId = null;
     this.setDimensions(snapshot.width || 1200, snapshot.height || 900);
     this.inkLayer.setAttribute("data-engine", snapshot.engine || "drawn");
     this.inkLayer.innerHTML = snapshot.inkHtml || "";
+    this._bboxCache.clear();
     this.selected.clear();
     this._renderOverlay();
-    if (Array.isArray(snapshot.history) && snapshot.history.length > 0) {
-      this.history = [...snapshot.history];
-      this.historyIdx = Math.max(0, Math.min(snapshot.historyIdx ?? 0, this.history.length - 1));
-    } else {
-      this.history = [this.inkLayer.innerHTML];
-      this.historyIdx = 0;
-    }
-    this.onHistoryChange(this.canUndo(), this.canRedo());
+    this.resetHistory();
     if (resetZoom) {
       this.fitToScreen();
     }
@@ -255,11 +576,11 @@ export class VectorEditor {
   }
 
   getPathCount() {
-    return this.getInkPaths().length;
+    return this.inkLayer.childElementCount;
   }
 
   hasContent() {
-    return this.getInkPaths().length > 0;
+    return Boolean(this.inkLayer.firstElementChild);
   }
 
   applyTransform() {
@@ -268,9 +589,10 @@ export class VectorEditor {
   }
 
   setZoom(newZoom, pivotX = null, pivotY = null) {
-    const clamped = Math.max(0.15, Math.min(6.0, newZoom));
+    this._syncStageMetrics();
+    const clamped = clamp(newZoom, 0.15, 6.0);
+    const rect = this._stageRect;
     if (pivotX === null || pivotY === null) {
-      const rect = this.stageEl.getBoundingClientRect();
       pivotX = rect.width / 2;
       pivotY = rect.height / 2;
     }
@@ -284,7 +606,8 @@ export class VectorEditor {
   }
 
   fitToScreen() {
-    const rect = this.stageEl.getBoundingClientRect();
+    this._syncStageMetrics();
+    const rect = this._stageRect;
     const padX = rect.width < 640 ? 16 : 36;
     const padY = rect.height < 640 ? 20 : 36;
     const availW = Math.max(120, rect.width - padX * 2);
@@ -298,45 +621,123 @@ export class VectorEditor {
   }
 
   clientToSvg(clientX, clientY) {
-    const ctm = this.svgEl.getScreenCTM();
-    if (!ctm) return { x: 0, y: 0 };
-    const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
-    return { x: pt.x, y: pt.y };
+    const rect = this._stageRect || (this._stageRect = this.stageEl.getBoundingClientRect());
+    return {
+      x: (clientX - rect.left - this.panX) / this.zoom,
+      y: (clientY - rect.top - this.panY) / this.zoom,
+    };
   }
 
-  /* ---------------- History (Undo / Redo) ---------------- */
+  svgToStage(svgX, svgY) {
+    return {
+      x: svgX * this.zoom + this.panX,
+      y: svgY * this.zoom + this.panY,
+    };
+  }
+
+  /* ---------------- Spatial BBox Cache ---------------- */
+
+  _getCachedBBox(el) {
+    let cached = this._bboxCache.get(el);
+    if (cached) return cached;
+    try {
+      const localBox = el.getBBox();
+      const mat = parseMatrix(el);
+      const sw = parseFloat(el.getAttribute("stroke-width") || "0");
+      const pad = Math.max(0.75, sw * 0.5);
+      const tb = transformBBoxLocal(localBox, mat, pad);
+      let invMatrix;
+      try {
+        invMatrix = mat.isIdentity ? mat : mat.inverse();
+      } catch {
+        invMatrix = new DOMMatrix();
+      }
+      cached = {
+        minX: tb.x,
+        minY: tb.y,
+        maxX: tb.x + tb.width,
+        maxY: tb.y + tb.height,
+        x: tb.x,
+        y: tb.y,
+        width: tb.width,
+        height: tb.height,
+        invMatrix,
+        sw,
+      };
+      this._bboxCache.set(el, cached);
+      return cached;
+    } catch {
+      return null;
+    }
+  }
+
+  _invalidateBBox(el) {
+    this._bboxCache.delete(el);
+  }
+
+  /* ---------------- O(1) Reversible Command History ---------------- */
 
   resetHistory() {
-    this.history = [this.inkLayer.innerHTML];
-    this.historyIdx = 0;
-    this.onHistoryChange(this.canUndo(), this.canRedo());
+    this.cmdHistory = [];
+    this.historyIdx = -1;
+    this.onHistoryChange(false, false);
   }
 
-  commitHistory() {
-    const snap = this.inkLayer.innerHTML;
-    if (this.history[this.historyIdx] === snap) return;
-    this.history = this.history.slice(0, this.historyIdx + 1);
-    this.history.push(snap);
-    if (this.history.length > MAX_HISTORY) {
-      this.history.shift();
+  _pushCommand(cmd) {
+    if (!cmd) return;
+    if (this.historyIdx < this.cmdHistory.length - 1) {
+      this.cmdHistory = this.cmdHistory.slice(0, this.historyIdx + 1);
     }
-    this.historyIdx = this.history.length - 1;
+    this.cmdHistory.push(cmd);
+    if (this.cmdHistory.length > MAX_HISTORY) {
+      this.cmdHistory.shift();
+    }
+    this.historyIdx = this.cmdHistory.length - 1;
     this.onHistoryChange(this.canUndo(), this.canRedo());
     this.onContentChange();
   }
 
   canUndo() {
-    return this.historyIdx > 0;
+    return this.historyIdx >= 0;
   }
 
   canRedo() {
-    return this.historyIdx < this.history.length - 1;
+    return this.historyIdx < this.cmdHistory.length - 1;
+  }
+
+  _insertEntry({ el, parent, nextSibling }) {
+    const targetParent = parent || this.inkLayer;
+    if (nextSibling && nextSibling.parentNode === targetParent) {
+      targetParent.insertBefore(el, nextSibling);
+    } else {
+      targetParent.appendChild(el);
+    }
+    this._invalidateBBox(el);
   }
 
   undo() {
     if (!this.canUndo()) return;
-    this.historyIdx -= 1;
-    this.inkLayer.innerHTML = this.history[this.historyIdx];
+    const cmd = this.cmdHistory[this.historyIdx--];
+    if (cmd.type === "add") {
+      for (const entry of cmd.entries) {
+        this._invalidateBBox(entry.el);
+        entry.el.remove();
+      }
+    } else if (cmd.type === "remove") {
+      for (let i = cmd.entries.length - 1; i >= 0; i--) {
+        this._insertEntry(cmd.entries[i]);
+      }
+    } else if (cmd.type === "attrs") {
+      for (const ch of cmd.changes) {
+        if (ch.prev === null || ch.prev === undefined) ch.el.removeAttribute(ch.attr);
+        else ch.el.setAttribute(ch.attr, ch.prev);
+        this._invalidateBBox(ch.el);
+      }
+    } else if (cmd.type === "order") {
+      for (const entry of cmd.before) {
+        this._insertEntry(entry);
+      }
+    }
     this.selected.clear();
     this._renderOverlay();
     this._emitSelection();
@@ -346,8 +747,27 @@ export class VectorEditor {
 
   redo() {
     if (!this.canRedo()) return;
-    this.historyIdx += 1;
-    this.inkLayer.innerHTML = this.history[this.historyIdx];
+    const cmd = this.cmdHistory[++this.historyIdx];
+    if (cmd.type === "add") {
+      for (const entry of cmd.entries) {
+        this._insertEntry(entry);
+      }
+    } else if (cmd.type === "remove") {
+      for (const entry of cmd.entries) {
+        this._invalidateBBox(entry.el);
+        entry.el.remove();
+      }
+    } else if (cmd.type === "attrs") {
+      for (const ch of cmd.changes) {
+        if (ch.next === null || ch.next === undefined) ch.el.removeAttribute(ch.attr);
+        else ch.el.setAttribute(ch.attr, ch.next);
+        this._invalidateBBox(ch.el);
+      }
+    } else if (cmd.type === "order") {
+      for (const entry of cmd.after) {
+        this._insertEntry(entry);
+      }
+    }
     this.selected.clear();
     this._renderOverlay();
     this._emitSelection();
@@ -395,7 +815,7 @@ export class VectorEditor {
 
   getElementColor(el) {
     const engine = el.getAttribute("data-engine");
-    if (engine === "vtracer") {
+    if (engine === "vtracer" || engine === "pen-pressure") {
       return el.getAttribute("fill") || el.getAttribute("stroke") || "#1a1a2e";
     }
     const stroke = el.getAttribute("stroke");
@@ -404,26 +824,61 @@ export class VectorEditor {
   }
 
   getElementStrokeWidth(el) {
+    if (el.getAttribute("data-engine") === "pen-pressure") {
+      return parseFloat(el.getAttribute("data-base-width") || "3.0");
+    }
     return parseFloat(el.getAttribute("stroke-width") || "0");
   }
 
   setSelectedStrokeWidth(widthPx) {
-    const val = Math.max(0, Math.min(48, Number(widthPx)));
+    const val = clamp(Number(widthPx), 0, 48);
     if (this.selected.size === 0) {
       this.penStyle.width = Math.max(0.5, val);
       return;
     }
+    const changes = [];
     for (const el of this.selected) {
-      if (el.getAttribute("data-engine") === "vtracer") {
-        const fill = el.getAttribute("fill") || "#1a1a2e";
-        el.setAttribute("stroke", fill);
-        el.setAttribute("stroke-linejoin", "round");
-        el.setAttribute("stroke-linecap", "round");
-        el.setAttribute("paint-order", "stroke fill");
+      const engine = el.getAttribute("data-engine");
+      if (engine === "pen-pressure" && this._pressureData.has(el)) {
+        const pData = this._pressureData.get(el);
+        const newW = Math.max(0.5, val);
+        const prevD = el.getAttribute("d");
+        const nextD = buildPressureOutlineSvgD(pData.points, newW);
+        const prevBW = el.getAttribute("data-base-width");
+        const nextBW = newW.toFixed(2);
+        changes.push({ el, attr: "d", prev: prevD, next: nextD });
+        changes.push({ el, attr: "data-base-width", prev: prevBW, next: nextBW });
+        el.setAttribute("d", nextD);
+        el.setAttribute("data-base-width", nextBW);
+        this._invalidateBBox(el);
+        continue;
       }
-      el.setAttribute("stroke-width", val.toFixed(2));
+      if (engine === "vtracer") {
+        const fill = el.getAttribute("fill") || "#1a1a2e";
+        for (const [attr, next] of [
+          ["stroke", fill],
+          ["stroke-linejoin", "round"],
+          ["stroke-linecap", "round"],
+          ["paint-order", "stroke fill"],
+        ]) {
+          const prev = el.getAttribute(attr);
+          if (prev !== next) {
+            changes.push({ el, attr, prev, next });
+            el.setAttribute(attr, next);
+          }
+        }
+      }
+      const prevW = el.getAttribute("stroke-width");
+      const nextW = val.toFixed(2);
+      if (prevW !== nextW) {
+        changes.push({ el, attr: "stroke-width", prev: prevW, next: nextW });
+        el.setAttribute("stroke-width", nextW);
+        this._invalidateBBox(el);
+      }
     }
-    this.commitHistory();
+    if (changes.length) {
+      this._pushCommand({ type: "attrs", changes });
+    }
     this._renderOverlay();
     this._emitSelection();
   }
@@ -433,94 +888,166 @@ export class VectorEditor {
       this.penStyle.color = hexColor;
       return;
     }
+    const changes = [];
     for (const el of this.selected) {
       const engine = el.getAttribute("data-engine");
-      if (engine === "vtracer") {
-        el.setAttribute("fill", hexColor);
-        el.setAttribute("stroke", hexColor);
+      if (engine === "vtracer" || engine === "pen-pressure") {
+        for (const attr of ["fill", "stroke"]) {
+          const prev = el.getAttribute(attr);
+          if (prev !== hexColor) {
+            changes.push({ el, attr, prev, next: hexColor });
+            el.setAttribute(attr, hexColor);
+          }
+        }
       } else {
         const fill = el.getAttribute("fill");
         if (fill && fill !== "none") {
+          changes.push({ el, attr: "fill", prev: fill, next: hexColor });
           el.setAttribute("fill", hexColor);
         }
-        el.setAttribute("stroke", hexColor);
+        const prevS = el.getAttribute("stroke");
+        if (prevS !== hexColor) {
+          changes.push({ el, attr: "stroke", prev: prevS, next: hexColor });
+          el.setAttribute("stroke", hexColor);
+        }
       }
     }
-    this.commitHistory();
+    if (changes.length) {
+      this._pushCommand({ type: "attrs", changes });
+    }
     this._emitSelection();
   }
 
   setSelectedOpacity(opacity01) {
-    const val = Math.max(0.05, Math.min(1.0, Number(opacity01)));
+    const val = clamp(Number(opacity01), 0.05, 1.0);
     if (this.selected.size === 0) {
       this.penStyle.opacity = val;
       return;
     }
+    const changes = [];
+    const nextOp = val.toFixed(2);
     for (const el of this.selected) {
-      el.setAttribute("opacity", val.toFixed(2));
+      const prevOp = el.getAttribute("opacity");
+      if (prevOp !== nextOp) {
+        changes.push({ el, attr: "opacity", prev: prevOp, next: nextOp });
+        el.setAttribute("opacity", nextOp);
+      }
     }
-    this.commitHistory();
+    if (changes.length) {
+      this._pushCommand({ type: "attrs", changes });
+    }
     this._emitSelection();
   }
 
   nudgeSelected(dx, dy) {
     if (this.selected.size === 0) return;
     const delta = new DOMMatrix().translate(dx, dy);
+    const changes = [];
     for (const el of this.selected) {
-      const next = delta.multiply(parseMatrix(el));
-      el.setAttribute("transform", formatMatrix(next));
+      const prev = el.getAttribute("transform");
+      const next = formatMatrix(delta.multiply(parseMatrix(el)));
+      changes.push({ el, attr: "transform", prev, next });
+      el.setAttribute("transform", next);
+      this._invalidateBBox(el);
     }
-    this.commitHistory();
+    this._pushCommand({ type: "attrs", changes });
     this._renderOverlay();
   }
 
   duplicateSelected() {
     if (this.selected.size === 0) return;
     const copies = [];
+    const entries = [];
     const delta = new DOMMatrix().translate(18, 18);
     for (const el of this.selected) {
       const clone = el.cloneNode(true);
       clone.setAttribute("id", `dup-${Date.now().toString(36)}-${this.idCounter++}`);
       const next = delta.multiply(parseMatrix(clone));
       clone.setAttribute("transform", formatMatrix(next));
+      if (this._pressureData.has(el)) {
+        const pd = this._pressureData.get(el);
+        this._pressureData.set(clone, { points: pd.points.map((pt) => ({ ...pt })), baseWidth: pd.baseWidth });
+      }
       this.inkLayer.appendChild(clone);
+      entries.push({ el: clone, parent: this.inkLayer, nextSibling: null });
       copies.push(clone);
     }
     this.selected = new Set(copies);
-    this.commitHistory();
+    this._pushCommand({ type: "add", entries });
     this._renderOverlay();
     this._emitSelection();
   }
 
   deleteSelected() {
     if (this.selected.size === 0) return;
-    for (const el of this.selected) {
+    const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
+    const entries = ordered.map((el) => ({
+      el,
+      parent: el.parentNode || this.inkLayer,
+      nextSibling: el.nextSibling,
+    }));
+    for (const el of ordered) {
+      this._invalidateBBox(el);
       el.remove();
     }
     this.selected.clear();
-    this.commitHistory();
+    if (entries.length) {
+      this._pushCommand({ type: "remove", entries });
+    }
     this._renderOverlay();
     this._emitSelection();
   }
 
   bringToFront() {
     if (this.selected.size === 0) return;
-    for (const el of this.selected) {
+    const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
+    const before = ordered.map((el) => ({ el, parent: el.parentNode, nextSibling: el.nextSibling }));
+    for (const el of ordered) {
       this.inkLayer.appendChild(el);
     }
-    this.commitHistory();
+    const after = ordered.map((el) => ({ el, parent: el.parentNode, nextSibling: el.nextSibling }));
+    this._pushCommand({ type: "order", before, after });
   }
 
   sendToBack() {
     if (this.selected.size === 0) return;
+    const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
+    const before = ordered.map((el) => ({ el, parent: el.parentNode, nextSibling: el.nextSibling }));
     const first = this.inkLayer.firstChild;
-    for (const el of this.selected) {
+    for (const el of ordered) {
       this.inkLayer.insertBefore(el, first);
     }
-    this.commitHistory();
+    const after = ordered.map((el) => ({ el, parent: el.parentNode, nextSibling: el.nextSibling }));
+    this._pushCommand({ type: "order", before, after });
   }
 
-  /* ---------------- Pointer & Gesture Handling ---------------- */
+  /* ---------------- Pointer & Gesture Handling (Hardware Pen Priority) ---------------- */
+
+  _pruneStaleTouches(now) {
+    for (const [id, info] of this.touchPointers.entries()) {
+      if (now - info.ts > STALE_TOUCH_MS) {
+        this.touchPointers.delete(id);
+      }
+    }
+  }
+
+  _cancelActiveInteraction() {
+    const inter = this.interaction;
+    if (!inter) return;
+    if (inter.kind === "draw") {
+      this._clearWetCanvas();
+    } else if (inter.kind === "eraser" && inter.removedEntries?.length) {
+      // Restore partial erasures if gesture aborted unexpectedly
+      for (let i = inter.removedEntries.length - 1; i >= 0; i--) {
+        this._insertEntry(inter.removedEntries[i]);
+      }
+    } else if (inter.kind === "marquee" || inter.kind === "lasso") {
+      this._clearTempOverlayShapes();
+    } else if (inter.kind === "move" || inter.kind === "scale" || inter.kind === "rotate") {
+      this._finalizeDragGroup(false, inter);
+    }
+    this.interaction = null;
+  }
 
   _onDoubleClick(e) {
     if (this.tool !== "select") return;
@@ -528,13 +1055,14 @@ export class VectorEditor {
       "#ink-layer path, #ink-layer polyline, #ink-layer polygon, #ink-layer line, #ink-layer circle, #ink-layer ellipse, #ink-layer rect"
     );
     if (!hitEl) return;
-    const refBox = getSvgBBoxInRoot(hitEl, this.svgEl);
+    const refBox = this._getCachedBBox(hitEl);
+    if (!refBox) return;
     const yMin = refBox.y - 6;
     const yMax = refBox.y + refBox.height + 6;
     this.selected = new Set(
       this.getInkPaths().filter((el) => {
-        const b = getSvgBBoxInRoot(el, this.svgEl);
-        return b.y + b.height >= yMin && b.y <= yMax;
+        const b = this._getCachedBBox(el);
+        return b && b.y + b.height >= yMin && b.y <= yMax;
       })
     );
     this._renderOverlay();
@@ -543,31 +1071,48 @@ export class VectorEditor {
 
   _onPointerDown(e) {
     if (e.button !== 0 && e.pointerType === "mouse") return;
-    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    const now = performance.now();
+    this._syncStageMetrics();
+    this._pruneStaleTouches(now);
 
-    if (this.activePointers.size === 2) {
-      this._finalizeDragGroup(false);
-      this.interaction = null;
-      this._clearTempOverlayShapes();
-      const pts = Array.from(this.activePointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const rect = this.stageEl.getBoundingClientRect();
-      const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
-      const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
-      this.pinchState = {
-        startDist: Math.max(10, dist),
-        startZoom: this.zoom,
-        startPanX: this.panX,
-        startPanY: this.panY,
-        startMidX: midX,
-        startMidY: midY,
-      };
-      return;
+    if (e.pointerType === "pen") {
+      // Hardware Apple Pencil preempts any resting palm touches or accidental touch pans/pinches
+      this.touchPointers.clear();
+      this.pinchState = null;
+      if (this.interaction && this.interaction.pointerType !== "pen") {
+        this._cancelActiveInteraction();
+      }
+      this.activePenId = e.pointerId;
+      try { this.stageEl.setPointerCapture?.(e.pointerId); } catch {}
+    } else if (e.pointerType === "touch") {
+      // Reject palm/finger touches while Apple Pencil is active or within post-lift cooldown
+      if (this.activePenId !== null || now - this.lastPenUpTime < PALM_COOLDOWN_MS) {
+        return;
+      }
+      this.touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: now });
+
+      if (this.touchPointers.size === 2) {
+        this._cancelActiveInteraction();
+        const pts = Array.from(this.touchPointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const rect = this._stageRect;
+        this.pinchState = {
+          startDist: Math.max(10, dist),
+          startZoom: this.zoom,
+          startPanX: this.panX,
+          startPanY: this.panY,
+          startMidX: (pts[0].x + pts[1].x) * 0.5 - rect.left,
+          startMidY: (pts[0].y + pts[1].y) * 0.5 - rect.top,
+        };
+        return;
+      }
+      if (this.touchPointers.size > 2) return;
+    } else {
+      this.mousePointerActive = true;
+      try { this.stageEl.setPointerCapture?.(e.pointerId); } catch {}
     }
 
-    if (this.activePointers.size > 2) return;
-
-    const isDrawingOrErasingTool = ["pen", "marker", "eraser"].includes(this.tool);
+    const isDrawingOrErasingTool = this.tool === "pen" || this.tool === "marker" || this.tool === "eraser";
     if (
       this.tool === "pan" ||
       this.spacePressed ||
@@ -575,6 +1120,8 @@ export class VectorEditor {
     ) {
       this.interaction = {
         kind: "pan",
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
         startX: e.clientX,
         startY: e.clientY,
         startPanX: this.panX,
@@ -591,20 +1138,27 @@ export class VectorEditor {
     }
 
     if (this.tool === "eraser") {
-      this.interaction = { kind: "eraser", erasedAny: false };
-      this._eraseAtClientPoint(e.clientX, e.clientY);
+      this._updateEraserCursor(e.clientX, e.clientY);
+      this.interaction = {
+        kind: "eraser",
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        prevSvgPt: svgPt,
+        removedEntries: [],
+      };
+      this._eraseAlongSegment(svgPt, svgPt);
       return;
     }
 
     if (this.tool === "lasso") {
-      this.interaction = { kind: "lasso", points: [svgPt] };
+      this.interaction = { kind: "lasso", pointerId: e.pointerId, pointerType: e.pointerType, points: [svgPt] };
       this._renderLassoPreview([svgPt]);
       return;
     }
 
     const handleRole = e.target?.getAttribute?.("data-handle");
     if (handleRole && this.selected.size > 0) {
-      this._startHandleTransform(handleRole, svgPt);
+      this._startHandleTransform(handleRole, svgPt, e);
       return;
     }
 
@@ -624,7 +1178,7 @@ export class VectorEditor {
         this._renderOverlay();
         this._emitSelection();
       }
-      this._startMoveSelected(svgPt);
+      this._startMoveSelected(svgPt, e);
       return;
     }
 
@@ -636,7 +1190,7 @@ export class VectorEditor {
       svgPt.y >= box.y &&
       svgPt.y <= box.y + box.height
     ) {
-      this._startMoveSelected(svgPt);
+      this._startMoveSelected(svgPt, e);
       return;
     }
 
@@ -644,145 +1198,183 @@ export class VectorEditor {
       this.selected.clear();
       this._emitSelection();
     }
-    this.interaction = { kind: "marquee", start: svgPt, current: svgPt };
+    this.interaction = { kind: "marquee", pointerId: e.pointerId, pointerType: e.pointerType, start: svgPt, current: svgPt };
     this._renderMarqueePreview(svgPt, svgPt);
   }
 
   _onPointerMove(e) {
-    if (!this.activePointers.has(e.pointerId)) return;
-    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    // Live eraser ring tracking on hover too (Apple Pencil / Mouse)
+    if (this.tool === "eraser" && (e.pointerType !== "touch" || !this.pencilOnly) && !this.pinchState) {
+      if (!this.interaction || e.pointerId === this.interaction.pointerId) {
+        this._updateEraserCursor(e.clientX, e.clientY);
+      }
+    }
 
-    if (this.activePointers.size === 2 && this.pinchState) {
-      const pts = Array.from(this.activePointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      const rect = this.stageEl.getBoundingClientRect();
-      const midX = (pts[0].x + pts[1].x) / 2 - rect.left;
-      const midY = (pts[0].y + pts[1].y) / 2 - rect.top;
-      const newZoom = Math.max(0.15, Math.min(6.0, this.pinchState.startZoom * (dist / this.pinchState.startDist)));
-      const worldX = (this.pinchState.startMidX - this.pinchState.startPanX) / this.pinchState.startZoom;
-      const worldY = (this.pinchState.startMidY - this.pinchState.startPanY) / this.pinchState.startZoom;
-      this.zoom = newZoom;
-      this.panX = midX - worldX * newZoom;
-      this.panY = midY - worldY * newZoom;
+    if (e.pointerType === "touch") {
+      if (this.activePenId !== null) return;
+      if (this.touchPointers.has(e.pointerId)) {
+        this.touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: performance.now() });
+      }
+      if (this.touchPointers.size === 2 && this.pinchState) {
+        const pts = Array.from(this.touchPointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const rect = this._stageRect || (this._stageRect = this.stageEl.getBoundingClientRect());
+        const midX = (pts[0].x + pts[1].x) * 0.5 - rect.left;
+        const midY = (pts[0].y + pts[1].y) * 0.5 - rect.top;
+        const newZoom = clamp(this.pinchState.startZoom * (dist / this.pinchState.startDist), 0.15, 6.0);
+        const worldX = (this.pinchState.startMidX - this.pinchState.startPanX) / this.pinchState.startZoom;
+        const worldY = (this.pinchState.startMidY - this.pinchState.startPanY) / this.pinchState.startZoom;
+        this.zoom = newZoom;
+        this.panX = midX - worldX * newZoom;
+        this.panY = midY - worldY * newZoom;
+        this.applyTransform();
+        this._renderOverlay();
+        return;
+      }
+    }
+
+    const inter = this.interaction;
+    if (!inter || e.pointerId !== inter.pointerId) return;
+
+    if (inter.kind === "pan") {
+      this.panX = inter.startPanX + (e.clientX - inter.startX);
+      this.panY = inter.startPanY + (e.clientY - inter.startY);
       this.applyTransform();
-      this._renderOverlay();
       return;
     }
 
-    if (!this.interaction) return;
+    if (inter.kind === "draw") {
+      this._continueDrawing(e);
+      return;
+    }
 
-    if (this.interaction.kind === "pan") {
-      this.panX = this.interaction.startPanX + (e.clientX - this.interaction.startX);
-      this.panY = this.interaction.startPanY + (e.clientY - this.interaction.startY);
-      this.applyTransform();
+    if (inter.kind === "eraser") {
+      const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+      const samples = coalesced && coalesced.length > 0 ? coalesced : [e];
+      for (const s of samples) {
+        const curPt = this.clientToSvg(s.clientX, s.clientY);
+        this._eraseAlongSegment(inter.prevSvgPt, curPt);
+        inter.prevSvgPt = curPt;
+      }
       return;
     }
 
     const svgPt = this.clientToSvg(e.clientX, e.clientY);
 
-    if (this.interaction.kind === "draw") {
-      const pts = this.interaction.points;
+    if (inter.kind === "marquee") {
+      inter.current = svgPt;
+      this._renderMarqueePreview(inter.start, svgPt);
+      return;
+    }
+
+    if (inter.kind === "lasso") {
+      const pts = inter.points;
       const last = pts[pts.length - 1];
-      if (Math.hypot(svgPt.x - last.x, svgPt.y - last.y) >= 1.5) {
-        pts.push(svgPt);
-        if (e.pointerType === "pen" && this.usePressure && e.pressure > 0) {
-          this.interaction.pressures.push(e.pressure);
-        }
-        this.interaction.pathEl.setAttribute("d", pointsToSmoothSvgD(pts));
-      }
-      return;
-    }
-
-    if (this.interaction.kind === "eraser") {
-      this._eraseAtClientPoint(e.clientX, e.clientY);
-      return;
-    }
-
-    if (this.interaction.kind === "marquee") {
-      this.interaction.current = svgPt;
-      this._renderMarqueePreview(this.interaction.start, svgPt);
-      return;
-    }
-
-    if (this.interaction.kind === "lasso") {
-      const pts = this.interaction.points;
-      const last = pts[pts.length - 1];
-      if (Math.hypot(svgPt.x - last.x, svgPt.y - last.y) >= 4) {
+      if (Math.hypot(svgPt.x - last.x, svgPt.y - last.y) >= 3.0 / this.zoom) {
         pts.push(svgPt);
         this._renderLassoPreview(pts);
       }
       return;
     }
 
-    if (this.interaction.kind === "move") {
-      const dx = svgPt.x - this.interaction.start.x;
-      const dy = svgPt.y - this.interaction.start.y;
+    if (inter.kind === "move") {
+      const dx = svgPt.x - inter.start.x;
+      const dy = svgPt.y - inter.start.y;
       const delta = new DOMMatrix().translate(dx, dy);
-      this.interaction.deltaMatrix = delta;
-      this.interaction.dragGroup.setAttribute("transform", formatMatrix(delta));
-      this.interaction.moved = Math.hypot(dx, dy) > 0.5;
-      this._renderOverlayForBox(
-        this._transformBBox(this.interaction.startBBox, delta)
-      );
+      inter.deltaMatrix = delta;
+      inter.dragGroup.setAttribute("transform", formatMatrix(delta));
+      inter.moved = Math.hypot(dx, dy) > 0.5;
+      this._renderOverlayForBox(this._transformBBox(inter.startBBox, delta));
       return;
     }
 
-    if (this.interaction.kind === "scale") {
-      const { anchor, origDist, startBBox, dragGroup } = this.interaction;
+    if (inter.kind === "scale") {
+      const { anchor, origDist, startBBox, dragGroup } = inter;
       const curDist = Math.max(8, Math.hypot(svgPt.x - anchor.x, svgPt.y - anchor.y));
-      const s = Math.max(0.1, Math.min(10.0, curDist / origDist));
+      const s = clamp(curDist / origDist, 0.1, 10.0);
       const delta = new DOMMatrix()
         .translate(anchor.x, anchor.y)
         .scale(s, s)
         .translate(-anchor.x, -anchor.y);
-      this.interaction.deltaMatrix = delta;
+      inter.deltaMatrix = delta;
       dragGroup.setAttribute("transform", formatMatrix(delta));
-      this.interaction.moved = true;
+      inter.moved = true;
       this._renderOverlayForBox(this._transformBBox(startBBox, delta));
       return;
     }
 
-    if (this.interaction.kind === "rotate") {
-      const { center, startAngle, startBBox, dragGroup } = this.interaction;
+    if (inter.kind === "rotate") {
+      const { center, startAngle, startBBox, dragGroup } = inter;
       const angle = Math.atan2(svgPt.y - center.y, svgPt.x - center.x);
       const deg = ((angle - startAngle) * 180) / Math.PI;
       const delta = new DOMMatrix()
         .translate(center.x, center.y)
         .rotate(deg)
         .translate(-center.x, -center.y);
-      this.interaction.deltaMatrix = delta;
+      inter.deltaMatrix = delta;
       dragGroup.setAttribute("transform", formatMatrix(delta));
-      this.interaction.moved = true;
+      inter.moved = true;
       this._renderOverlayForBox(this._transformBBox(startBBox, delta));
     }
   }
 
+  _onPointerCancel(e) {
+    if (e.pointerType === "touch") {
+      this.touchPointers.delete(e.pointerId);
+      if (this.touchPointers.size < 2) this.pinchState = null;
+    } else if (e.pointerType === "pen") {
+      if (this.activePenId === e.pointerId) {
+        this.activePenId = null;
+        this.lastPenUpTime = performance.now();
+      }
+    } else {
+      this.mousePointerActive = false;
+    }
+
+    if (this.interaction && this.interaction.pointerId === e.pointerId) {
+      // If drawing already captured points on pen cancel/lostcapture, commit cleanly instead of losing ink!
+      if (this.interaction.kind === "draw" && this.interaction.points.length >= 1) {
+        this._finishDrawing(this.interaction);
+        this.interaction = null;
+      } else {
+        this._cancelActiveInteraction();
+      }
+    }
+  }
+
   _onPointerUp(e) {
-    this.activePointers.delete(e.pointerId);
-    if (this.activePointers.size < 2) {
-      this.pinchState = null;
+    if (e.pointerType === "touch") {
+      this.touchPointers.delete(e.pointerId);
+      if (this.touchPointers.size < 2) this.pinchState = null;
+    } else if (e.pointerType === "pen") {
+      if (this.activePenId === e.pointerId) {
+        this.activePenId = null;
+        this.lastPenUpTime = performance.now();
+      }
+    } else {
+      this.mousePointerActive = false;
     }
 
     const inter = this.interaction;
-    if (!inter) return;
+    if (!inter || e.pointerId !== inter.pointerId) return;
     this.interaction = null;
 
     if (inter.kind === "draw") {
-      if (inter.points.length === 1) {
-        inter.pathEl.setAttribute("d", pointsToSmoothSvgD(inter.points));
+      // Flush any trailing coalesced samples cleanly
+      const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+      if (coalesced && coalesced.length > 0) {
+        for (const s of coalesced) {
+          this._appendDrawSample(inter, s);
+        }
       }
-      if (inter.pressures.length > 0 && this.tool === "pen") {
-        const avgP = inter.pressures.reduce((a, b) => a + b, 0) / inter.pressures.length;
-        const scaled = Math.max(1.0, this.penStyle.width * (0.65 + avgP * 0.8));
-        inter.pathEl.setAttribute("stroke-width", scaled.toFixed(2));
-      }
-      this.commitHistory();
+      this._finishDrawing(inter);
       return;
     }
 
     if (inter.kind === "eraser") {
-      if (inter.erasedAny) {
-        this.commitHistory();
+      if (e.pointerType === "touch") this._hideEraserCursor();
+      if (inter.removedEntries.length > 0) {
+        this._pushCommand({ type: "remove", entries: inter.removedEntries });
         this._renderOverlay();
         this._emitSelection();
       }
@@ -797,10 +1389,10 @@ export class VectorEditor {
       this._clearTempOverlayShapes();
       if (x2 - x1 > 4 || y2 - y1 > 4) {
         for (const el of this.getInkPaths()) {
-          const b = getSvgBBoxInRoot(el, this.svgEl);
-          const overlaps =
-            b.x + b.width >= x1 && b.x <= x2 && b.y + b.height >= y1 && b.y <= y2;
-          if (overlaps) this.selected.add(el);
+          const b = this._getCachedBBox(el);
+          if (b && b.maxX >= x1 && b.minX <= x2 && b.maxY >= y1 && b.minY <= y2) {
+            this.selected.add(el);
+          }
         }
       }
       this._renderOverlay();
@@ -813,8 +1405,9 @@ export class VectorEditor {
       if (inter.points.length >= 3) {
         this.selected.clear();
         for (const el of this.getInkPaths()) {
-          const b = getSvgBBoxInRoot(el, this.svgEl);
-          const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+          const b = this._getCachedBBox(el);
+          if (!b) continue;
+          const center = { x: (b.minX + b.maxX) * 0.5, y: (b.minY + b.maxY) * 0.5 };
           if (pointInPolygon(center, inter.points)) {
             this.selected.add(el);
           }
@@ -827,69 +1420,235 @@ export class VectorEditor {
 
     if (inter.kind === "move" || inter.kind === "scale" || inter.kind === "rotate") {
       this._finalizeDragGroup(Boolean(inter.moved), inter);
-      if (inter.moved) {
-        this.commitHistory();
-      }
       this._renderOverlay();
     }
   }
 
+  /* ---------------- 120fps Wet-Ink Canvas Drawing ---------------- */
+
   _startDrawing(svgPt, e) {
     const isMarker = this.tool === "marker";
-    const pathEl = document.createElementNS(SVG_NS, "path");
-    pathEl.setAttribute("id", `draw-${Date.now().toString(36)}-${this.idCounter++}`);
-    pathEl.setAttribute("data-engine", "drawn");
-    pathEl.setAttribute("fill", "none");
-    pathEl.setAttribute("stroke", this.penStyle.color);
-    pathEl.setAttribute(
-      "stroke-width",
-      (isMarker ? Math.max(12, this.penStyle.width * 3.5) : this.penStyle.width).toFixed(2)
-    );
-    pathEl.setAttribute("stroke-linecap", "round");
-    pathEl.setAttribute("stroke-linejoin", "round");
-    if (isMarker) {
-      pathEl.setAttribute("opacity", "0.35");
-      this.inkLayer.insertBefore(pathEl, this.inkLayer.firstChild);
-    } else {
-      if (this.penStyle.opacity < 0.99) {
-        pathEl.setAttribute("opacity", this.penStyle.opacity.toFixed(2));
-      }
-      this.inkLayer.appendChild(pathEl);
-    }
-    pathEl.setAttribute("d", pointsToSmoothSvgD([svgPt]));
+    const isPressurePen =
+      !isMarker && this.usePressure && (e.pointerType === "pen" || (e.pressure > 0 && e.pressure !== 0.5));
+    const baseW = isMarker ? Math.max(12, this.penStyle.width * 3.5) : this.penStyle.width;
+    const p0 = e.pressure > 0 ? e.pressure : 0.5;
+    const pt0 = { x: svgPt.x, y: svgPt.y, p: p0 };
+    const st0 = this.svgToStage(svgPt.x, svgPt.y);
 
-    const pressures =
-      e.pointerType === "pen" && this.usePressure && e.pressure > 0 ? [e.pressure] : [];
+    if (this.wetCanvasEl && this.wetCtx) {
+      this._clearWetCanvas();
+      this.wetCanvasEl.style.opacity = isMarker ? "0.35" : this.penStyle.opacity.toFixed(2);
+      const rPx = isPressurePen ? radiusForPressure(baseW, p0) * this.zoom : Math.max(0.5, baseW * 0.5 * this.zoom);
+      this.wetCtx.fillStyle = this.penStyle.color;
+      this.wetCtx.strokeStyle = this.penStyle.color;
+      this.wetCtx.lineCap = "round";
+      this.wetCtx.lineJoin = "round";
+      this.wetCtx.beginPath();
+      this.wetCtx.arc(st0.x, st0.y, Math.max(0.6, rPx), 0, Math.PI * 2);
+      this.wetCtx.fill();
+    }
+
     this.interaction = {
       kind: "draw",
-      pathEl,
-      points: [svgPt],
-      pressures,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType,
+      isMarker,
+      isPressurePen,
+      color: this.penStyle.color,
+      baseWidth: baseW,
+      opacity: isMarker ? 0.35 : this.penStyle.opacity,
+      points: [pt0],
+      smoothedPt: { ...pt0 },
+      lastMidScreen: { ...st0 },
+      lastScreen: { ...st0 },
     };
   }
 
-  _eraseAtClientPoint(clientX, clientY) {
-    const radius = 10;
-    const offsets = [
-      [0, 0],
-      [-radius, 0],
-      [radius, 0],
-      [0, -radius],
-      [0, radius],
-    ];
-    for (const [ox, oy] of offsets) {
-      const hits = document.elementsFromPoint(clientX + ox, clientY + oy);
-      for (const hit of hits) {
-        if (hit.parentElement === this.inkLayer || hit.closest?.("#ink-layer") === this.inkLayer) {
-          if (hit !== this.inkLayer) {
-            this.selected.delete(hit);
-            hit.remove();
-            if (this.interaction) this.interaction.erasedAny = true;
+  _appendDrawSample(inter, ev) {
+    const rawSvg = this.clientToSvg(ev.clientX, ev.clientY);
+    const pts = inter.points;
+    const last = pts[pts.length - 1];
+    const minStep = Math.max(0.16, 0.50 / this.zoom);
+    const dx = rawSvg.x - last.x;
+    const dy = rawSvg.y - last.y;
+    const svgDist = Math.hypot(dx, dy);
+    if (svgDist < minStep) return;
+
+    // Velocity-adaptive EMA stabilization: responsive at high speed, steady on slow small glyphs
+    const screenDist = svgDist * this.zoom;
+    const alpha = clamp(0.60 + screenDist * 0.06, 0.60, 0.94);
+    const sx = inter.smoothedPt.x + (rawSvg.x - inter.smoothedPt.x) * alpha;
+    const sy = inter.smoothedPt.y + (rawSvg.y - inter.smoothedPt.y) * alpha;
+    const rawP = ev.pressure > 0 ? ev.pressure : inter.smoothedPt.p;
+    const sp = inter.smoothedPt.p + (rawP - inter.smoothedPt.p) * 0.45;
+    inter.smoothedPt = { x: sx, y: sy, p: sp };
+    const nextPt = { x: sx, y: sy, p: sp };
+    pts.push(nextPt);
+
+    if (this.wetCtx) {
+      const curSt = this.svgToStage(sx, sy);
+      const prevSt = inter.lastScreen;
+      const midSt = { x: (prevSt.x + curSt.x) * 0.5, y: (prevSt.y + curSt.y) * 0.5 };
+      const segW = inter.isPressurePen
+        ? Math.max(0.8, radiusForPressure(inter.baseWidth, sp) * 2 * this.zoom)
+        : Math.max(0.8, inter.baseWidth * this.zoom);
+      this.wetCtx.strokeStyle = inter.color;
+      this.wetCtx.lineWidth = segW;
+      this.wetCtx.beginPath();
+      this.wetCtx.moveTo(inter.lastMidScreen.x, inter.lastMidScreen.y);
+      this.wetCtx.quadraticCurveTo(prevSt.x, prevSt.y, midSt.x, midSt.y);
+      this.wetCtx.stroke();
+      inter.lastMidScreen = midSt;
+      inter.lastScreen = curSt;
+    }
+  }
+
+  _continueDrawing(e) {
+    const inter = this.interaction;
+    if (!inter || inter.kind !== "draw") return;
+    const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+    const samples = coalesced && coalesced.length > 0 ? coalesced : [e];
+    for (const s of samples) {
+      this._appendDrawSample(inter, s);
+    }
+  }
+
+  _finishDrawing(inter) {
+    this._clearWetCanvas();
+    if (this.wetCanvasEl) this.wetCanvasEl.style.opacity = "1";
+
+    const rawPts = inter.points;
+    if (!rawPts || rawPts.length === 0) return;
+
+    const simpPts = simplifyStrokePoints(rawPts, Math.max(0.10, 0.25 / this.zoom));
+    const pathEl = document.createElementNS(SVG_NS, "path");
+    pathEl.setAttribute("id", `draw-${Date.now().toString(36)}-${this.idCounter++}`);
+
+    if (inter.isPressurePen && simpPts.length >= 2) {
+      const dStr = buildPressureOutlineSvgD(simpPts, inter.baseWidth);
+      pathEl.setAttribute("data-engine", "pen-pressure");
+      pathEl.setAttribute("data-base-width", inter.baseWidth.toFixed(2));
+      pathEl.setAttribute("fill", inter.color);
+      pathEl.setAttribute("stroke", inter.color);
+      pathEl.setAttribute("stroke-width", "0");
+      pathEl.setAttribute("stroke-linejoin", "round");
+      pathEl.setAttribute("stroke-linecap", "round");
+      pathEl.setAttribute("paint-order", "stroke fill");
+      pathEl.setAttribute("d", dStr);
+      this._pressureData.set(pathEl, { points: simpPts, baseWidth: inter.baseWidth });
+    } else {
+      pathEl.setAttribute("data-engine", "drawn");
+      pathEl.setAttribute("fill", "none");
+      pathEl.setAttribute("stroke", inter.color);
+      pathEl.setAttribute("stroke-width", inter.baseWidth.toFixed(2));
+      pathEl.setAttribute("stroke-linecap", "round");
+      pathEl.setAttribute("stroke-linejoin", "round");
+      pathEl.setAttribute("d", pointsToSmoothSvgD(simpPts));
+    }
+
+    if (inter.opacity < 0.99) {
+      pathEl.setAttribute("opacity", inter.opacity.toFixed(2));
+    }
+
+    let nextSibling = null;
+    if (inter.isMarker && this.inkLayer.firstChild) {
+      nextSibling = this.inkLayer.firstChild;
+      this.inkLayer.insertBefore(pathEl, nextSibling);
+    } else {
+      this.inkLayer.appendChild(pathEl);
+    }
+
+    this._getCachedBBox(pathEl);
+    this._pushCommand({
+      type: "add",
+      entries: [{ el: pathEl, parent: this.inkLayer, nextSibling }],
+    });
+  }
+
+  /* ---------------- Adjustable Swept-Capsule Spatial Eraser ---------------- */
+
+  _eraseAlongSegment(p0, p1) {
+    const rSvg = Math.max(1.5, (this.eraserSize * 0.5) / this.zoom);
+    const rSq = rSvg * rSvg;
+    const capMinX = Math.min(p0.x, p1.x) - rSvg;
+    const capMaxX = Math.max(p0.x, p1.x) + rSvg;
+    const capMinY = Math.min(p0.y, p1.y) - rSvg;
+    const capMaxY = Math.max(p0.y, p1.y) + rSvg;
+
+    const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    const stepSpacing = Math.max(1.2, rSvg * 0.48);
+    const nSteps = Math.max(1, Math.min(28, Math.ceil(segLen / stepSpacing)));
+
+    // Precompute probe rings for narrowphase SVG geometry tests (at most 5 probes per step)
+    const r65 = rSvg * 0.65;
+    const r92 = rSvg * 0.92;
+    const probeOffsets = rSvg > 2.4
+      ? [[0, 0], [r65, 0], [-r65, 0], [0, r65], [0, -r65], [r92, r92 * 0.4], [-r92, -r92 * 0.4]]
+      : [[0, 0]];
+
+    const children = Array.from(this.inkLayer.children);
+    const toRemove = [];
+
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i];
+      if (!el.matches?.("path, polyline, polygon, line, circle, ellipse, rect")) continue;
+      const box = this._getCachedBBox(el);
+      if (!box) continue;
+      if (box.maxX < capMinX || box.minX > capMaxX || box.maxY < capMinY || box.minY > capMaxY) {
+        continue;
+      }
+      if (distSqSegToAABB(p0.x, p0.y, p1.x, p1.y, box) > rSq) {
+        continue;
+      }
+
+      // Tiny dots/glyphs strictly enveloped near segment hit cleanly
+      const smallDot = box.width <= rSvg * 1.45 && box.height <= rSvg * 1.45;
+      let hit = smallDot;
+
+      if (!hit && typeof el.isPointInFill === "function") {
+        const fill = el.getAttribute("fill");
+        const stroke = el.getAttribute("stroke");
+        const useFill = fill && fill !== "none";
+        const useStroke = stroke && stroke !== "none" && box.sw > 0;
+        const invM = box.invMatrix;
+
+        for (let s = 0; s <= nSteps && !hit; s++) {
+          const t = nSteps === 0 ? 0 : s / nSteps;
+          const cx = p0.x + (p1.x - p0.x) * t;
+          const cy = p0.y + (p1.y - p0.y) * t;
+          for (const [ox, oy] of probeOffsets) {
+            const px = cx + ox;
+            const py = cy + oy;
+            if (px < box.minX || px > box.maxX || py < box.minY || py > box.maxY) continue;
+            const localPt = invM.isIdentity ? { x: px, y: py } : new DOMPoint(px, py).matrixTransform(invM);
+            if ((useFill && el.isPointInFill(localPt)) || (useStroke && el.isPointInStroke(localPt))) {
+              hit = true;
+              break;
+            }
           }
+        }
+      } else if (!hit) {
+        hit = true;
+      }
+
+      if (hit) {
+        toRemove.push({ el, parent: el.parentNode || this.inkLayer, nextSibling: el.nextSibling });
+      }
+    }
+
+    if (toRemove.length > 0) {
+      for (const entry of toRemove) {
+        this.selected.delete(entry.el);
+        this._invalidateBBox(entry.el);
+        entry.el.remove();
+        if (this.interaction?.removedEntries) {
+          this.interaction.removedEntries.push(entry);
         }
       }
     }
   }
+
+  /* ---------------- Selection Transform Group ---------------- */
 
   _createDragGroup() {
     const startBBox = this._computeSelectionBBox();
@@ -899,8 +1658,9 @@ export class VectorEditor {
     const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
     const items = ordered.map((el) => ({
       el,
-      parent: el.parentNode,
+      parent: el.parentNode || this.inkLayer,
       nextSibling: el.nextSibling,
+      startAttr: el.getAttribute("transform"),
       startMatrix: parseMatrix(el),
     }));
 
@@ -915,11 +1675,14 @@ export class VectorEditor {
     if (!inter || !inter.dragGroup) return;
     const { dragGroup, items, deltaMatrix } = inter;
     const delta = deltaMatrix || new DOMMatrix();
+    const changes = [];
 
     for (const item of items) {
       if (applyTransform) {
-        const next = delta.multiply(item.startMatrix);
-        item.el.setAttribute("transform", formatMatrix(next));
+        const nextStr = formatMatrix(delta.multiply(item.startMatrix));
+        item.el.setAttribute("transform", nextStr);
+        changes.push({ el: item.el, attr: "transform", prev: item.startAttr, next: nextStr });
+        this._invalidateBBox(item.el);
       }
       const targetParent = item.parent || this.inkLayer;
       if (item.nextSibling && item.nextSibling.parentNode === targetParent) {
@@ -929,41 +1692,36 @@ export class VectorEditor {
       }
     }
     dragGroup.remove();
+
+    if (applyTransform && changes.length > 0) {
+      this._pushCommand({ type: "attrs", changes });
+    }
   }
 
   _transformBBox(box, matrix) {
     if (!box) return null;
-    const pts = [
-      new DOMPoint(box.x, box.y).matrixTransform(matrix),
-      new DOMPoint(box.x + box.width, box.y).matrixTransform(matrix),
-      new DOMPoint(box.x, box.y + box.height).matrixTransform(matrix),
-      new DOMPoint(box.x + box.width, box.y + box.height).matrixTransform(matrix),
-    ];
-    const xs = pts.map((p) => p.x);
-    const ys = pts.map((p) => p.y);
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs);
-    const minY = Math.min(...ys);
-    const maxY = Math.max(...ys);
+    const tb = transformBBoxLocal(box, matrix, 0);
     return {
-      x: minX,
-      y: minY,
-      width: Math.max(12, maxX - minX),
-      height: Math.max(12, maxY - minY),
+      x: tb.x,
+      y: tb.y,
+      width: Math.max(12, tb.width),
+      height: Math.max(12, tb.height),
     };
   }
 
-  _startMoveSelected(svgPt) {
+  _startMoveSelected(svgPt, e) {
     const groupData = this._createDragGroup();
     this.interaction = {
       kind: "move",
+      pointerId: e.pointerId,
+      pointerType: e.pointerType,
       start: svgPt,
       ...groupData,
       moved: false,
     };
   }
 
-  _startHandleTransform(role, svgPt) {
+  _startHandleTransform(role, svgPt, e) {
     const box = this._computeSelectionBBox();
     if (!box) return;
     const groupData = this._createDragGroup();
@@ -971,7 +1729,15 @@ export class VectorEditor {
     if (role === "rotate") {
       const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
       const startAngle = Math.atan2(svgPt.y - center.y, svgPt.x - center.x);
-      this.interaction = { kind: "rotate", center, startAngle, ...groupData, moved: false };
+      this.interaction = {
+        kind: "rotate",
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        center,
+        startAngle,
+        ...groupData,
+        moved: false,
+      };
       return;
     }
 
@@ -983,24 +1749,30 @@ export class VectorEditor {
     };
     const anchor = anchors[role] || anchors.nw;
     const origDist = Math.max(8, Math.hypot(svgPt.x - anchor.x, svgPt.y - anchor.y));
-    this.interaction = { kind: "scale", anchor, origDist, ...groupData, moved: false };
+    this.interaction = {
+      kind: "scale",
+      pointerId: e.pointerId,
+      pointerType: e.pointerType,
+      anchor,
+      origDist,
+      ...groupData,
+      moved: false,
+    };
   }
 
   /* ---------------- Selection Box & Preview Overlay ---------------- */
 
   _computeSelectionBBox() {
     if (this.selected.size === 0) return null;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const el of this.selected) {
       if (!this.inkLayer.contains(el)) continue;
-      const b = getSvgBBoxInRoot(el, this.svgEl);
-      minX = Math.min(minX, b.x);
-      minY = Math.min(minY, b.y);
-      maxX = Math.max(maxX, b.x + b.width);
-      maxY = Math.max(maxY, b.y + b.height);
+      const b = this._getCachedBBox(el);
+      if (!b) continue;
+      minX = Math.min(minX, b.minX);
+      minY = Math.min(minY, b.minY);
+      maxX = Math.max(maxX, b.maxX);
+      maxY = Math.max(maxY, b.maxY);
     }
     if (!isFinite(minX)) return null;
     const pad = 6;

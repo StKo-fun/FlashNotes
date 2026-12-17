@@ -388,6 +388,10 @@
             </div>
           </div>
 
+          <!-- Hardware-Accelerated Wet-Ink Stroke Canvas & Live Eraser Ring -->
+          <canvas id="wet-ink-canvas" class="wet-ink-canvas" aria-hidden="true"></canvas>
+          <div id="eraser-cursor" class="eraser-cursor hidden" aria-hidden="true"></div>
+
           <!-- Split Before/After Curtain View -->
           <div id="split-compare-view" class="split-compare-view hidden" style="--split: 50%;">
             <div class="split-frame">
@@ -443,6 +447,27 @@
             <div class="spinner"></div>
             <p id="loading-text">影・罫線を除去して高精度ベクトル変換中...</p>
           </div>
+        </div>
+
+        <!-- Eraser Quick Size Bar (shown above Tool Dock when Eraser tool is active) -->
+        <div id="eraser-quick-bar" class="eraser-quick-bar hidden" role="region" aria-label="消しゴムサイズ調整">
+          <span class="eraser-bar-lbl">消しゴム</span>
+          <div class="eraser-presets" id="eraser-presets">
+            <button type="button" class="eraser-preset-btn" data-size="8" title="極細 (8px)">
+              <span class="preset-dot" style="width:5px;height:5px;"></span>
+            </button>
+            <button type="button" class="eraser-preset-btn active" data-size="20" title="標準 (20px)">
+              <span class="preset-dot" style="width:9px;height:9px;"></span>
+            </button>
+            <button type="button" class="eraser-preset-btn" data-size="36" title="太め (36px)">
+              <span class="preset-dot" style="width:13px;height:13px;"></span>
+            </button>
+            <button type="button" class="eraser-preset-btn" data-size="68" title="特大 (68px)">
+              <span class="preset-dot" style="width:17px;height:17px;"></span>
+            </button>
+          </div>
+          <input id="dock-eraser-size" type="range" min="4" max="100" step="1" value="20" aria-label="消しゴムの大きさ" />
+          <span id="val-dock-eraser" class="val-badge">20px</span>
         </div>
 
         <!-- Bottom Floating Glass Tool Dock -->
@@ -537,6 +562,19 @@
             <p id="vtracer-width-hint" class="hint-text hidden">
               VTracer輪郭は外周ストローク拡張で太さを調整します。細かな線幅調整は「単線ストローク」方式が最適です。
             </p>
+          </div>
+
+          <!-- Eraser Size -->
+          <div id="eraser-size-section" class="control-row">
+            <div class="row-head">
+              <label for="insp-eraser-size">消しゴムの大きさ</label>
+              <div class="stepper">
+                <button id="btn-eraser-minus" type="button" class="step-btn" title="-4">-4</button>
+                <span id="val-insp-eraser" class="val-badge">20px</span>
+                <button id="btn-eraser-plus" type="button" class="step-btn" title="+4">+4</button>
+              </div>
+            </div>
+            <input id="insp-eraser-size" type="range" min="4" max="100" step="1" value="20" />
           </div>
 
           <!-- Ink Swatches & Color Picker -->

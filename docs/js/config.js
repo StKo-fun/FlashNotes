@@ -14,4 +14,5 @@ export const STORAGE_KEYS = {
   clientId: "flashnotes_gdrive_client_id",
   activeNotebookId: "flashnotes_active_notebook_id",
   activeFolderId: "flashnotes_active_folder_id",
+  eraserSize: "flashnotes_eraser_size",
 };
