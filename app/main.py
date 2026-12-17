@@ -220,7 +220,7 @@ async def convert_note(
     corners: str = Form(""),
     min_speckle: int = Form(1),
     thickness_adjust: int = Form(0),
-    smoothing: float = Form(1.8),
+    smoothing: float = Form(1.2),
     stroke_scale: float = Form(1.0),
     max_dimension: int = Form(0),
 ) -> ConvertResponse:

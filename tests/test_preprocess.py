@@ -266,3 +266,65 @@ def test_hue_angle_merges_pink_halo_into_single_red_layer() -> None:
     # Should produce 1 black layer + 1 unified red layer (NOT separate pink halo layers)
     assert len(res.hi_color_layers) == 2
     assert len(res.color_layers) == 2
+
+
+def test_local_ridge_preserves_tiny_character_holes() -> None:
+    """Tiny kanji/box strokes must keep interior holes open without crushing."""
+    w, h = 400, 300
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Draw a 14x14 small square with an interior white hole (like kanji '口'/'日')
+    cv2.rectangle(img, (180, 140), (194, 154), (25, 25, 30), 2)
+    cv2.line(img, (180, 147), (194, 147), (25, 25, 30), 2)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", auto_crop=False, auto_deskew=False, remove_lines=False),
+    )
+    # Center of upper and lower half-holes at hi_scale must remain white (0)
+    s = res.hi_scale
+    assert res.hi_ink_mask[144 * s, 187 * s] == 0
+    assert res.hi_ink_mask[151 * s, 187 * s] == 0
+    # Outer edges must be extracted as ink (255)
+    assert res.hi_ink_mask[140 * s, 187 * s] == 255
+
+
+def test_faint_yellow_orange_ink_recovery() -> None:
+    """Faint high-luminance orange/amber pen labels alongside black text must be recovered."""
+    w, h = 600, 400
+    img = np.full((h, w, 3), 250, dtype=np.uint8)
+    cv2.putText(img, "Circuit", (60, 150), cv2.FONT_HERSHEY_SIMPLEX, 1.3, (25, 25, 30), 4, cv2.LINE_AA)
+    # Faint warm amber/yellow-orange label (BGR: ~115, 200, 238 -> high L, moderate chroma)
+    cv2.putText(img, "SL", (320, 150), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (115, 200, 238), 3, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", color_mode="color", auto_crop=False, auto_deskew=False),
+    )
+    assert len(res.hi_color_layers) == 2
+    assert np.any(res.ink_mask[115:160, 315:390] > 0)
+
+
+def test_ruled_line_removal_preserves_circuit_wires() -> None:
+    """Horizontal dark handwritten circuit wires & underlines must not be erased by ruled-line removal."""
+    w, h = 900, 600
+    img = np.full((h, w, 3), 252, dtype=np.uint8)
+    # Faint gray Campus ruled line
+    cv2.line(img, (30, 150), (870, 150), (218, 220, 224), 1)
+    # Handwritten dark horizontal circuit wire & underline
+    cv2.line(img, (180, 260), (480, 260), (35, 35, 42), 3, cv2.LINE_AA)
+    cv2.rectangle(img, (280, 248), (360, 272), (35, 35, 42), 3, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", remove_lines=True, auto_crop=False, auto_deskew=False),
+    )
+    # Ruled line erased
+    assert np.sum(res.ink_mask[148:153, 600:800] > 0) == 0
+    # Horizontal wire completely preserved
+    assert np.sum(res.ink_mask[258:263, 185:275] > 0) > 150

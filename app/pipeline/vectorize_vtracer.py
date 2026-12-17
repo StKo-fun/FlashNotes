@@ -37,7 +37,7 @@ def vectorize_vtracer(
     prep: PreprocessResult,
     color_mode: str = "color",
     filter_speckle: int = 1,
-    smoothing: float = 1.8,
+    smoothing: float = 1.2,
     max_colors: int = 5,
 ) -> tuple[str, int, list[str]]:
     """Trace each smooth supersampled color layer independently using bw spline fitting."""
@@ -66,9 +66,9 @@ def vectorize_vtracer(
     layers = list(reversed(layers))
 
     scale_factor = max(1.0, float(hi_scale) / 2.0)
-    length_threshold = max(4.0, min(10.0, (1.6 + float(smoothing) * 0.95) * scale_factor))
-    corner_threshold = int(round(max(38.0, min(85.0, 42.0 + float(smoothing) * 9.0))))
-    splice_threshold = int(round(max(45.0, min(80.0, 42.0 + float(smoothing) * 8.0))))
+    length_threshold = max(3.5, min(8.5, (2.3 + float(smoothing) * 0.95) * (scale_factor * 0.72 if hi_scale >= 3 else 1.0)))
+    corner_threshold = int(round(max(35.0, min(80.0, 36.0 + float(smoothing) * 8.0))))
+    splice_threshold = int(round(max(45.0, min(78.0, 38.0 + float(smoothing) * 8.0))))
     speckle_hi = max(1, min(6, int(round(filter_speckle))))
 
     cfg = vtracer.Config(
