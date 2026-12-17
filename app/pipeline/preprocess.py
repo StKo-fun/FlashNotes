@@ -397,36 +397,146 @@ def _remove_center_binding_spine(
     out_bgr[:, x0:x1][erase_band] = (255, 255, 255)
 
 
-def suppress_ruled_lines(normalized_bgr: np.ndarray) -> np.ndarray:
-    """Remove faint low-chroma notebook ruled/grid lines & center spine while keeping 100% of dark/colored ink."""
+def _suppress_ruled_lines_with_meta(normalized_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """Remove faint low-chroma notebook ruled/grid lines & center spine while keeping faint pencil & underlines."""
     h, w = normalized_bgr.shape[:2]
     gray = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2GRAY)
+    gf = gray.astype(np.float32)
     lab = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     chroma = np.hypot(lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0)
 
-    # Single-tier precision faint line mask (never touches dark circuit wires or underlines <= 187)
-    faint = ((gray > 189) & (gray < 252) & (chroma < 16.0)).astype(np.uint8) * 255
-    bh = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
-    th = cv2.dilate(bh, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
-    hl = cv2.morphologyEx(
-        th, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(45, w // 24), 1))
+    dark_ink = ((gf <= 187.0) | (chroma >= 14.0)).astype(np.uint8) * 255
+    prot_dark = cv2.dilate(dark_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
+
+    # Stage 1: Curved-safe 1D matched filter to detect true notebook ruled/grid lines
+    bx = cv2.blur(gf, (17, 1))
+    ab3 = np.vstack([bx[:3, :], bx[:-3, :]])
+    bl3 = np.vstack([bx[3:, :], bx[-3:, :]])
+    ab5 = np.vstack([bx[:5, :], bx[:-5, :]])
+    bl5 = np.vstack([bx[5:, :], bx[-5:, :]])
+    ridge_y = np.maximum(0.5 * (ab3 + bl3) - bx, 0.5 * (ab5 + bl5) - bx)
+    flank_white_y = np.minimum(ab5, bl5) >= 242.0
+
+    cand_h = (
+        (ridge_y >= 2.3)
+        & flank_white_y
+        & (gf > 189.0)
+        & (gf < 249.0)
+        & (chroma < 16.0)
+        & (prot_dark == 0)
+    ).astype(np.uint8) * 255
+    bh_det = cv2.morphologyEx(cand_h, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1)))
+    th_det = cv2.dilate(bh_det, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+    hl_seg = cv2.morphologyEx(
+        th_det, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(60, w // 20), 1))
     )
-    hl = cv2.dilate(hl, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
 
-    bv = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15)))
-    tv = cv2.dilate(bv, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
-    vl = cv2.morphologyEx(
-        tv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(45, h // 24)))
+    hl_band = cv2.dilate(hl_seg, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 7)), iterations=1)
+    row_cov = np.sum(hl_band > 0, axis=1) / float(w)
+    min_row_cov = 0.28 if w > h * 1.05 else 0.52
+    active_rows = np.where(row_cov >= min_row_cov)[0]
+    peaks: list[int] = []
+    for r in active_rows:
+        if not peaks or int(r) - peaks[-1] > 14:
+            peaks.append(int(r))
+    has_full_line = bool(row_cov.size > 0 and float(np.max(row_cov)) >= 0.65)
+    has_h_lines = bool(len(peaks) >= 5 or has_full_line)
+
+    by = cv2.blur(gf, (1, 17))
+    lf3 = np.hstack([by[:, :3], by[:, :-3]])
+    rt3 = np.hstack([by[:, 3:], by[:, -3:]])
+    lf5 = np.hstack([by[:, :5], by[:, :-5]])
+    rt5 = np.hstack([by[:, 5:], by[:, -5:]])
+    ridge_x = np.maximum(0.5 * (lf3 + rt3) - by, 0.5 * (lf5 + rt5) - by)
+    flank_white_x = np.minimum(lf5, rt5) >= 242.0
+
+    cand_v = (
+        (ridge_x >= 2.3)
+        & flank_white_x
+        & (gf > 189.0)
+        & (gf < 249.0)
+        & (chroma < 16.0)
+        & (prot_dark == 0)
+    ).astype(np.uint8) * 255
+    bv_det = cv2.morphologyEx(cand_v, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 25)))
+    tv_det = cv2.dilate(bv_det, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
+    vl_seg = cv2.morphologyEx(
+        tv_det, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(60, h // 20)))
     )
-    vl = cv2.dilate(vl, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
+    vl_band = cv2.dilate(vl_seg, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1)), iterations=1)
+    col_cov = np.sum(vl_band > 0, axis=0) / float(h)
+    has_v_lines = bool(col_cov.size > 0 and float(np.max(col_cov)) >= 0.50)
 
-    real_ink = ((gray <= 187) | (chroma >= 14.0)).astype(np.uint8) * 255
-    prot = cv2.dilate(real_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
-    erase = ((hl > 0) | (vl > 0)) & (prot == 0)
-
+    has_ruled_lines = has_h_lines or has_v_lines
     out = normalized_bgr.copy()
-    out[erase] = (255, 255, 255)
+
+    if has_ruled_lines:
+        r15 = cv2.GaussianBlur(gf, (0, 0), 1.5) - gf
+        non_ruled_cores = (r15 >= 6.0) & (hl_band == 0) & (vl_band == 0)
+        has_dark_pen = bool(
+            int(np.sum(non_ruled_cores)) >= 40
+            and float(np.mean((gf[non_ruled_cores] < 160.0) | (chroma[non_ruled_cores] >= 16.0))) >= 0.18
+        )
+
+        if has_dark_pen:
+            # Proven spotless curved-safe cleaner for dark/color pen lined notebooks
+            faint = ((gray > 189) & (gray < 252) & (chroma < 16.0)).astype(np.uint8) * 255
+            bh_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1)))
+            th_full = cv2.dilate(bh_full, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+            hl = cv2.morphologyEx(
+                th_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(45, w // 24), 1))
+            )
+            hl = cv2.dilate(hl, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+
+            bv_full = cv2.morphologyEx(faint, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15)))
+            tv_full = cv2.dilate(bv_full, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
+            vl = cv2.morphologyEx(
+                tv_full, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(45, h // 24)))
+            )
+            vl = cv2.dilate(vl, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)), iterations=1)
+            erase = ((hl > 0) | (vl > 0)) & (prot_dark == 0)
+        else:
+            # Pure faint-pencil lined notebook: ridge-selective line removal with crossing protection
+            cand_soft = (
+                (ridge_y >= 1.4)
+                & flank_white_y
+                & (gf > 189.0)
+                & (gf < 251.5)
+                & (chroma < 16.0)
+                & (prot_dark == 0)
+            ).astype(np.uint8) * 255
+            bh2 = cv2.morphologyEx(cand_soft, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (21, 1)))
+            th2 = cv2.dilate(bh2, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)), iterations=1)
+            hl_soft = cv2.morphologyEx(
+                th2, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(48, w // 24), 1))
+            )
+            hl = cv2.dilate(
+                cv2.bitwise_or(hl_seg, hl_soft),
+                cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)),
+                iterations=1,
+            )
+            vl = (
+                cv2.dilate(vl_seg, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)), iterations=1)
+                if has_v_lines
+                else np.zeros((h, w), dtype=np.uint8)
+            )
+
+            lf2 = np.hstack([gf[:, :2], gf[:, :-2]])
+            rt2 = np.hstack([gf[:, 2:], gf[:, -2:]])
+            horiz_curv = 0.5 * (lf2 + rt2) - gf
+            cross_ink = ((gf <= 187.0) | (chroma >= 14.0) | (horiz_curv >= 5.5)).astype(np.uint8) * 255
+            prot_cross = cv2.dilate(cross_ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
+            erase = ((hl > 0) | (vl > 0)) & (prot_cross == 0)
+
+        out[erase] = (255, 255, 255)
+
     _remove_center_binding_spine(out, gray, chroma)
+    return out, has_ruled_lines
+
+
+def suppress_ruled_lines(normalized_bgr: np.ndarray) -> np.ndarray:
+    """Remove faint low-chroma notebook ruled/grid lines & center spine while keeping 100% of dark/colored ink."""
+    out, _ = _suppress_ruled_lines_with_meta(normalized_bgr)
     return out
 
 
@@ -630,7 +740,7 @@ def _cluster_hue_and_build_hi_layers(
             rep_bgr = np.clip(
                 np.median(core if len(core) > 0 else normalized_bgr[ys, xs], axis=0), 0, 255
             ).astype(np.uint8)
-            if float(np.mean(rep_bgr)) < 150.0:
+            if float(np.mean(rep_bgr)) < 242.0:
                 hex_col = "#111827"
                 bgr_val = _hex_to_bgr(hex_col)
             else:
@@ -763,7 +873,7 @@ def _cluster_hue_and_build_hi_layers(
         rep_n = np.clip(np.median(core_n if len(core_n) > 0 else neut_bgr, axis=0), 0, 255).astype(
             np.uint8
         )
-        if float(np.mean(rep_n)) >= 145.0:
+        if float(np.mean(rep_n)) >= 235.0:
             neut_hex = _bgr_to_hex(rep_n)
 
     hi_layers_meta: list[tuple[float, int, str, np.ndarray]] = []
@@ -826,13 +936,49 @@ def extract_supersampled_ink(
     options: PreprocessOptions,
     used_corners: list[list[float]] | None = None,
     deskew_angle: float = 0.0,
+    has_ruled_lines: bool = False,
 ) -> PreprocessResult:
-    """Extract razor-sharp ink via valley-preserving local-ridge hysteresis (dark + chroma)."""
+    """Extract razor-sharp ink via adaptive contrast, PSF restoration, and valley-preserving ridge hysteresis."""
     h, w = normalized_bgr.shape[:2]
     hi_scale = _choose_supersample_scale(w, h, options.quality_mode)
     hi_w, hi_h = w * hi_scale, h * hi_scale
 
     gray_1x = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2GRAY)
+    gf = gray_1x.astype(np.float32)
+    r15_1x = cv2.GaussianBlur(gf, (0, 0), 1.5) - gf
+    valid_paper = bg_gray >= 100.0
+    smooth_bright = (gf > 235.0) & (np.abs(r15_1x) < 3.0) & valid_paper
+    if int(np.sum(smooth_bright)) > 200:
+        paper_std = float(np.clip(np.std(gf[smooth_bright]), 1.2, 8.0))
+        paper_med = float(np.median(gf[smooth_bright]))
+    else:
+        paper_std = 2.8
+        paper_med = 253.0
+
+    # Ridge-core global contrast calibration: lifts faint pencil / low-contrast scans safely
+    core_mask_1x = (
+        (r15_1x >= max(5.5, 2.1 * paper_std))
+        & (gf < paper_med - max(9.0, 3.5 * paper_std))
+        & valid_paper
+    )
+    if int(np.sum(core_mask_1x)) >= 80:
+        core_vals = gf[core_mask_1x]
+        dark_core_frac = float(np.mean(core_vals < 145.0))
+        p10_core = float(np.percentile(core_vals, 10))
+        ink_depth_p90 = max(25.0, paper_med - p10_core)
+        contrast_gain = float(np.clip(140.0 / ink_depth_p90, 1.0, 1.70))
+    else:
+        dark_core_frac = 0.0
+        contrast_gain = 1.0
+
+    if contrast_gain > 1.03:
+        dead = 2.2 * paper_std
+        depth = np.maximum(0.0, paper_med - gf)
+        boosted_depth = np.where(depth > dead, dead + (depth - dead) * contrast_gain, depth)
+        gf_work = np.clip(paper_med - boosted_depth, 0.0, 255.0)
+    else:
+        gf_work = gf
+
     lab_1x = cv2.cvtColor(normalized_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     da_1x = lab_1x[:, :, 1] - 128.0
     db_1x = lab_1x[:, :, 2] - 128.0
@@ -842,22 +988,38 @@ def extract_supersampled_ink(
     db_1x[bg_gray < 80.0] = 0.0
 
     if hi_scale > 1:
-        up_gray = cv2.resize(gray_1x, (hi_w, hi_h), interpolation=cv2.INTER_LANCZOS4).astype(
-            np.float32
-        )
-        da_hi = cv2.resize(da_1x, (hi_w, hi_h), interpolation=cv2.INTER_LANCZOS4)
-        db_hi = cv2.resize(db_1x, (hi_w, hi_h), interpolation=cv2.INTER_LANCZOS4)
+        up_raw = cv2.resize(gf, (hi_w, hi_h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        up_gray = cv2.resize(gf_work, (hi_w, hi_h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        da_hi = cv2.resize(da_1x, (hi_w, hi_h), interpolation=cv2.INTER_CUBIC)
+        db_hi = cv2.resize(db_1x, (hi_w, hi_h), interpolation=cv2.INTER_CUBIC)
         chroma_hi = np.hypot(da_hi, db_hi)
+        valid_bg_hi = cv2.resize(bg_gray, (hi_w, hi_h), interpolation=cv2.INTER_LINEAR) >= 95.0
     else:
-        up_gray = gray_1x.astype(np.float32)
+        up_raw = gf.astype(np.float32)
+        up_gray = gf_work.astype(np.float32)
         da_hi = da_1x
         db_hi = db_1x
         chroma_hi = chroma_1x
+        valid_bg_hi = bg_gray >= 95.0
+
+    # Asymmetric dead-zone sub-pixel PSF restoration for low-res pages
+    low_res_boost = float(np.clip((1250.0 - float(min(w, h))) / 450.0, 0.0, 1.0))
+    if low_res_boost > 0.02:
+        psf_blur = cv2.GaussianBlur(up_gray, (0, 0), 0.72 * hi_scale)
+        detail = up_gray - psf_blur
+        pos_valley_restore = np.maximum(detail, 0.0) * (0.95 * low_res_boost)
+        in_real_stroke = up_raw < (paper_med - max(15.0, 5.2 * paper_std))
+        neg_stroke_restore = np.where(
+            in_real_stroke, np.minimum(detail, 0.0) * (0.65 * low_res_boost), 0.0
+        )
+        work_gray = np.clip(up_gray + pos_valley_restore + neg_stroke_restore, 0.0, 255.0)
+    else:
+        work_gray = up_gray
 
     sens = float(np.clip(options.sensitivity, 0, 100))
     adj = int(np.clip(options.thickness_adjust, -3, 3))
 
-    # 1. Dark Ink Valley-Preserving Local-Ridge Hysteresis
+    # 1. Multi-Scale Valley-Preserving Ridge + Sharp Faint-Pencil Hysteresis
     t_seed = float(np.clip(160.0 + sens * 0.76 + adj * 8.0, 125.0, 228.0))
     t_weak = min(238.0, t_seed + 22.0)
     solid_core_t = float(np.clip(110.0 + sens * 0.60 + adj * 7.0, 80.0, 175.0))
@@ -870,25 +1032,60 @@ def extract_supersampled_ink(
         delta_strong *= 0.72
         delta_weak *= 0.72
 
-    g_mean = cv2.GaussianBlur(up_gray, (0, 0), 1.5 * hi_scale)
-    g_diff = g_mean - up_gray
+    g_fine = cv2.GaussianBlur(work_gray, (0, 0), 0.85 * hi_scale) - work_gray
+    g_med = cv2.GaussianBlur(work_gray, (0, 0), 1.50 * hi_scale) - work_gray
+    g_wide = cv2.GaussianBlur(work_gray, (0, 0), 3.10 * hi_scale) - work_gray
 
-    strong_dark = ((g_diff >= delta_strong) & (up_gray < t_seed)) | (up_gray < solid_core_t)
-    weak_dark = (g_diff >= delta_weak) & (up_gray < t_weak)
+    is_dark_pen_lined = has_ruled_lines and (dark_core_frac >= 0.20) and (options.quality_mode != "pencil")
+    g_diff = g_med if is_dark_pen_lined else np.maximum(g_med, 1.22 * g_fine)
+
+    strong_dark = ((g_diff >= delta_strong) & (work_gray < t_seed)) | (work_gray < solid_core_t)
+    weak_dark = (g_diff >= delta_weak) & (work_gray < t_weak)
+
+    if not is_dark_pen_lined:
+        hk = 7 * hi_scale + 1
+        near_dark_halo = (
+            cv2.dilate(
+                ((up_raw < 182.0).astype(np.uint8) * 255),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hk, hk)),
+            )
+            > 0
+        )
+        raw_faint_ceil = min(229.0, paper_med - max(15.5, 5.4 * paper_std))
+        eff_std = paper_std * (1.0 + 0.45 * (contrast_gain - 1.0))
+        sens_scale = float(np.clip(1.18 - (sens / 100.0) * 0.36, 0.78, 1.25))
+        f_fine_min = max(5.2, 2.15 * eff_std) * sens_scale
+        f_med_min = max(8.8, 3.10 * eff_std) * sens_scale
+        wide_pos = np.maximum(g_wide, 1.0)
+        strong_faint = (
+            (g_fine >= f_fine_min)
+            & (g_med >= f_med_min)
+            & (g_fine >= 0.40 * wide_pos)
+            & (up_raw < raw_faint_ceil)
+            & (~near_dark_halo)
+            & valid_bg_hi
+        )
+        weak_faint = (
+            (g_fine >= f_fine_min * 0.65)
+            & (g_fine >= 0.35 * wide_pos)
+            & (up_raw < min(236.0, raw_faint_ceil + 6.0))
+            & valid_bg_hi
+        )
+        strong_dark = strong_dark | strong_faint
+        weak_dark = weak_dark | weak_faint
 
     if options.quality_mode == "pencil":
         win = min(25, min(h, w) | 1)
         if win % 2 == 0:
             win = max(3, win - 1)
-        gray_f = gray_1x.astype(np.float32)
         sauv = threshold_sauvola(
-            gray_f,
+            gf,
             window_size=win,
             k=max(0.06, 0.22 - 0.1 * (sens / 100.0)),
         )
-        local_ridge_1x = cv2.GaussianBlur(gray_f, (0, 0), 2.5) - gray_f
+        local_ridge_1x = cv2.GaussianBlur(gf, (0, 0), 2.5) - gf
         pencil_1x = (
-            ((gray_f < sauv) & (local_ridge_1x >= 4.5) & ((255.0 - gray_f) >= 16.0) & (bg_gray >= 80.0)).astype(
+            ((gf < sauv) & (local_ridge_1x >= 4.5) & ((255.0 - gf) >= 16.0) & (bg_gray >= 80.0)).astype(
                 np.uint8
             )
             * 255
@@ -900,6 +1097,19 @@ def extract_supersampled_ink(
         strong_dark = strong_dark | pencil_hi
 
     hi_mask = _hysteresis_reconstruct(strong_dark, weak_dark)
+
+    # Drop isolated faint JPEG mosquito specks (< 9 native px without a dark core)
+    if np.any(hi_mask):
+        nl, labels, stats, _ = cv2.connectedComponentsWithStats(hi_mask, connectivity=8)
+        if nl > 1:
+            areas = stats[:, cv2.CC_STAT_AREA]
+            tiny_lim = 9 * hi_scale * hi_scale
+            dark_core_labels = np.unique(labels[(hi_mask > 0) & (up_raw <= 172.0)])
+            keep_cc = np.zeros(nl, dtype=bool)
+            keep_cc[1:] = areas[1:] >= tiny_lim
+            keep_cc[dark_core_labels] = True
+            keep_cc[0] = False
+            hi_mask = np.where(keep_cc[labels], np.uint8(255), np.uint8(0))
 
     # 2. Colored Ink Local-Ridge Hysteresis (recovers faint yellow/orange while preserving kanji gaps)
     if options.color_mode == "color":
@@ -1007,7 +1217,9 @@ def preprocess_image(data: bytes, options: PreprocessOptions | None = None) -> P
     """Run full page detection/warp, shadow normalization, auto-deskew, line/spine clean, and extraction."""
     opts = options or PreprocessOptions()
     max_dim = _resolve_max_dimension(opts)
-    bgr = load_image_from_bytes(data, max_dimension=max_dim)
+    has_crop = bool((opts.corners and len(opts.corners) == 4) or opts.auto_crop)
+    load_max = max(max_dim, 3800) if has_crop else max_dim
+    bgr = load_image_from_bytes(data, max_dimension=load_max)
 
     used_corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
     if opts.corners and len(opts.corners) == 4:
@@ -1018,6 +1230,15 @@ def preprocess_image(data: bytes, options: PreprocessOptions | None = None) -> P
         if detected:
             used_corners = detected_corners
             bgr = warp_page_quad(bgr, detected_corners)
+
+    ch, cw = bgr.shape[:2]
+    if max_dim > 0 and max(ch, cw) > max_dim:
+        scale = max_dim / float(max(ch, cw))
+        bgr = cv2.resize(
+            bgr,
+            (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
 
     normalized, bg_gray = remove_shadow_and_background(bgr, shadow_strength=opts.shadow_strength)
     deskew_angle = 0.0
@@ -1035,8 +1256,9 @@ def preprocess_image(data: bytes, options: PreprocessOptions | None = None) -> P
                 borderMode=cv2.BORDER_REPLICATE,
             )
 
+    has_ruled_lines = False
     if opts.remove_lines:
-        normalized = suppress_ruled_lines(normalized)
+        normalized, has_ruled_lines = _suppress_ruled_lines_with_meta(normalized)
 
     return extract_supersampled_ink(
         bgr,
@@ -1045,4 +1267,5 @@ def preprocess_image(data: bytes, options: PreprocessOptions | None = None) -> P
         opts,
         used_corners=used_corners,
         deskew_angle=deskew_angle,
+        has_ruled_lines=has_ruled_lines,
     )

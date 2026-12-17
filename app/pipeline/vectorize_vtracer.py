@@ -65,11 +65,15 @@ def vectorize_vtracer(
     # Draw lighter/chromatic layers first and dark ink last so crisp black strokes stay on top
     layers = list(reversed(layers))
 
+    is_low_res_doc = min(prep.width, prep.height) < 1150
     scale_factor = max(1.0, float(hi_scale) / 2.0)
     length_threshold = max(3.5, min(8.5, (2.3 + float(smoothing) * 0.95) * (scale_factor * 0.72 if hi_scale >= 3 else 1.0)))
+    if is_low_res_doc:
+        length_threshold = min(length_threshold, 3.8)
     corner_threshold = int(round(max(35.0, min(80.0, 36.0 + float(smoothing) * 8.0))))
     splice_threshold = int(round(max(45.0, min(78.0, 38.0 + float(smoothing) * 8.0))))
     speckle_hi = max(1, min(6, int(round(filter_speckle))))
+    path_precision = 2 if (hi_scale >= 3 or is_low_res_doc) else 1
 
     cfg = vtracer.Config(
         clustering="bw",
@@ -80,7 +84,7 @@ def vectorize_vtracer(
         length_threshold=length_threshold,
         max_iterations=15,
         splice_threshold=splice_threshold,
-        path_precision=1,
+        path_precision=path_precision,
         optimize=2,
     )
 

@@ -328,3 +328,82 @@ def test_ruled_line_removal_preserves_circuit_wires() -> None:
     assert np.sum(res.ink_mask[148:153, 600:800] > 0) == 0
     # Horizontal wire completely preserved
     assert np.sum(res.ink_mask[258:263, 185:275] > 0) > 150
+
+
+def test_faint_pencil_and_low_res_text_recovered_in_default_high_mode() -> None:
+    """Low-contrast faint mechanical pencil & fine low-res glyphs must extract cleanly as dark #111827."""
+    w, h = 800, 1000
+    rng = np.random.default_rng(19)
+    paper = np.full((h, w, 3), 251.0, dtype=np.float32) + rng.normal(0.0, 1.4, size=(h, w, 1))
+    img = np.clip(paper, 0, 255).astype(np.uint8)
+
+    # Small printed box & thin glyph
+    cv2.rectangle(img, (60, 60), (260, 110), (145, 145, 148), 1)
+    cv2.putText(img, "E = -dlogZ/dB", (72, 93), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 150, 152), 1, cv2.LINE_AA)
+
+    # Faint mechanical pencil handwriting (gray ~208-216 on ~251 paper)
+    pts_pencil = np.array([[180, 520], [260, 515], [340, 540], [430, 525]], dtype=np.int32)
+    cv2.polylines(img, [pts_pencil], False, (210, 210, 212), 2, cv2.LINE_AA)
+    cv2.line(img, (210, 560), (350, 560), (212, 212, 214), 2, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", remove_lines=True, auto_crop=False, auto_deskew=False),
+    )
+    assert res.hi_scale == 4
+    # Must snap to dark #111827 instead of pale washed-out gray
+    assert res.hi_palette == ["#111827"]
+    # Faint pencil curves and horizontal fraction/equals bars extracted cleanly
+    assert np.sum(res.ink_mask[505:570, 175:440] > 0) > 250
+    # Printed 1px table border & text extracted
+    assert np.sum(res.ink_mask[58:112, 58:262] > 0) > 250
+    # Empty paper corner stays completely clean
+    assert np.sum(res.ink_mask[750:900, 100:350] > 0) == 0
+
+
+def test_ruled_line_removal_preserves_faint_pencil_on_lined_notebook() -> None:
+    """Periodic notebook ruled lines must vanish while crossing faint pencil strokes survive."""
+    w, h = 900, 700
+    img = np.full((h, w, 3), 251, dtype=np.uint8)
+    for y in range(100, 620, 52):
+        cv2.line(img, (40, y), (860, y), (218, 220, 224), 1)
+    # Faint non-horizontal pencil stroke crossing multiple ruled lines
+    cv2.line(img, (220, 240), (340, 390), (202, 204, 206), 2, cv2.LINE_AA)
+    cv2.line(img, (340, 240), (220, 390), (202, 204, 206), 2, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", remove_lines=True, auto_crop=False, auto_deskew=False),
+    )
+    assert res.hi_palette == ["#111827"]
+    # Empty right-side ruled lines erased
+    assert np.sum(res.ink_mask[98:622, 550:820] > 0) == 0
+    # Crossing faint pencil strokes preserved
+    assert np.sum(res.ink_mask[245:385, 225:335] > 0) > 180
+
+
+def test_unlined_exam_preserves_answer_underlines_and_box_borders() -> None:
+    """Short printed answer blanks (______) on exam sheets must NOT be erased by remove_lines=True."""
+    w, h = 810, 1050
+    img = np.full((h, w, 3), 252, dtype=np.uint8)
+    # Exam header table borders & short answer underlines (< 42% of page width)
+    cv2.rectangle(img, (50, 50), (320, 130), (195, 195, 198), 1)
+    cv2.line(img, (120, 480), (280, 480), (200, 200, 204), 2)
+    cv2.line(img, (360, 480), (520, 480), (200, 200, 204), 2)
+
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+
+    res = preprocess_image(
+        buf.tobytes(),
+        PreprocessOptions(quality_mode="high", remove_lines=True, auto_crop=False, auto_deskew=False),
+    )
+    assert np.sum(res.ink_mask[476:484, 120:280] > 0) >= 120
+    assert np.sum(res.ink_mask[476:484, 360:520] > 0) >= 120
+    assert np.sum(res.ink_mask[48:53, 50:320] > 0) >= 150
