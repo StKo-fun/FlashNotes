@@ -4,7 +4,7 @@
  * PDF exporter, and icons) so the app boots and works completely offline on iPadOS/iOS/Desktop.
  */
 
-const CACHE_NAME = "flashnotes-shell-v1";
+const CACHE_NAME = "flashnotes-shell-v2";
 
 const PRECACHE_ASSETS = [
   "./",

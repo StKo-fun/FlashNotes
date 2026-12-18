@@ -153,6 +153,31 @@ a {
   z-index: 30;
 }
 
+/* iPadOS / iOS Home Screen Standalone PWA extra top clearance (prevents status-bar blur/overlap) */
+html.is-standalone .topbar {
+  padding-top: calc(16px + max(env(safe-area-inset-top, 0px), 26px));
+}
+
+html.is-standalone .drawer-panel {
+  padding-top: calc(20px + max(env(safe-area-inset-top, 0px), 26px));
+}
+
+html.is-standalone .modal {
+  padding-top: calc(20px + max(env(safe-area-inset-top, 0px), 26px));
+}
+
+@media all and (display-mode: standalone) {
+  .topbar {
+    padding-top: calc(16px + max(env(safe-area-inset-top, 0px), 26px));
+  }
+  .drawer-panel {
+    padding-top: calc(20px + max(env(safe-area-inset-top, 0px), 26px));
+  }
+  .modal {
+    padding-top: calc(20px + max(env(safe-area-inset-top, 0px), 26px));
+  }
+}
+
 .topbar-left {
   display: flex;
   align-items: center;

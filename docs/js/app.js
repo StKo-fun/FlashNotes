@@ -273,6 +273,10 @@ function applyTheme(theme) {
 }
 
 function initTheme() {
+  const isStandalone =
+    window.navigator.standalone === true ||
+    window.matchMedia?.("(display-mode: standalone)")?.matches === true;
+  document.documentElement.classList.toggle("is-standalone", isStandalone);
   const saved = localStorage.getItem(STORAGE_KEYS.theme) || "dark";
   applyTheme(saved === "light" ? "light" : "dark");
   $("btn-theme-toggle").addEventListener("click", () => {
