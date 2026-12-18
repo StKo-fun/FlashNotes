@@ -19,6 +19,22 @@ function clamp(v, lo, hi) {
 function parseMatrix(el) {
   const attr = el.getAttribute("transform");
   if (!attr) return new DOMMatrix();
+  const mMatch = attr.trim().match(/^matrix\(\s*([^)]+)\s*\)$/i);
+  if (mMatch) {
+    const nums = mMatch[1].trim().split(/[\s,]+/).map(Number);
+    if (nums.length === 6 && nums.every(Number.isFinite)) {
+      return new DOMMatrix(nums);
+    }
+  }
+  const list = el.transform?.baseVal;
+  if (list && list.numberOfItems > 0) {
+    let out = new DOMMatrix();
+    for (let i = 0; i < list.numberOfItems; i++) {
+      const m = list.getItem(i).matrix;
+      out = out.multiply(new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]));
+    }
+    return out;
+  }
   try {
     return new DOMMatrix(attr);
   } catch {
@@ -27,8 +43,11 @@ function parseMatrix(el) {
 }
 
 function formatMatrix(m) {
-  const r = (v) => Math.round(v * 10000) / 10000;
-  return `matrix(${r(m.a)} ${r(m.b)} ${r(m.c)} ${r(m.d)} ${r(m.e)} ${r(m.f)})`;
+  const r = (v) => {
+    const rounded = Math.round(v * 10000) / 10000;
+    return Object.is(rounded, -0) ? 0 : rounded;
+  };
+  return `matrix(${r(m.a)}, ${r(m.b)}, ${r(m.c)}, ${r(m.d)}, ${r(m.e)}, ${r(m.f)})`;
 }
 
 function transformBBoxLocal(bbox, matrix, pad = 0) {
@@ -806,6 +825,14 @@ export class VectorEditor {
       for (const entry of cmd.before) {
         this._insertEntry(entry);
       }
+    } else if (cmd.type === "page-rotate") {
+      this.setDimensions(cmd.prevWidth, cmd.prevHeight);
+      for (const ch of cmd.changes) {
+        if (ch.prev === null || ch.prev === undefined) ch.el.removeAttribute(ch.attr);
+        else ch.el.setAttribute(ch.attr, ch.prev);
+      }
+      this._bboxCache.clear();
+      this.fitToScreen();
     }
     this.selected.clear();
     this._renderOverlay();
@@ -837,6 +864,14 @@ export class VectorEditor {
       for (const entry of cmd.after) {
         this._insertEntry(entry);
       }
+    } else if (cmd.type === "page-rotate") {
+      this.setDimensions(cmd.nextWidth, cmd.nextHeight);
+      for (const ch of cmd.changes) {
+        if (ch.next === null || ch.next === undefined) ch.el.removeAttribute(ch.attr);
+        else ch.el.setAttribute(ch.attr, ch.next);
+      }
+      this._bboxCache.clear();
+      this.fitToScreen();
     }
     this.selected.clear();
     this._renderOverlay();
@@ -1082,6 +1117,41 @@ export class VectorEditor {
     this._pushCommand({ type: "order", before, after });
   }
 
+  rotatePage(direction = "cw") {
+    this.flushPendingInk();
+    this._cancelActiveInteraction();
+    const prevWidth = this.width;
+    const prevHeight = this.height;
+    const nextWidth = prevHeight;
+    const nextHeight = prevWidth;
+    const rotMat =
+      direction === "ccw"
+        ? new DOMMatrix([0, -1, 1, 0, 0, prevWidth])
+        : new DOMMatrix([0, 1, -1, 0, prevHeight, 0]);
+
+    const paths = this.getInkPaths();
+    const changes = [];
+    for (const el of paths) {
+      const prev = el.getAttribute("transform");
+      const next = formatMatrix(rotMat.multiply(parseMatrix(el)));
+      changes.push({ el, attr: "transform", prev, next });
+      el.setAttribute("transform", next);
+    }
+
+    this.setDimensions(nextWidth, nextHeight);
+    this._bboxCache.clear();
+    this._pushCommand({
+      type: "page-rotate",
+      prevWidth,
+      prevHeight,
+      nextWidth,
+      nextHeight,
+      changes,
+    });
+    this.fitToScreen();
+    this._renderOverlay();
+  }
+
   sendToBack() {
     if (this.selected.size === 0) return;
     const ordered = this.getInkPaths().filter((el) => this.selected.has(el));
@@ -1254,6 +1324,17 @@ export class VectorEditor {
     }
 
     if (this.tool === "lasso") {
+      const box = this._computeSelectionBBox();
+      if (
+        box &&
+        svgPt.x >= box.x &&
+        svgPt.x <= box.x + box.width &&
+        svgPt.y >= box.y &&
+        svgPt.y <= box.y + box.height
+      ) {
+        this._startMoveSelected(svgPt, e);
+        return;
+      }
       this.interaction = { kind: "lasso", pointerId: e.pointerId, pointerType: e.pointerType, points: [svgPt] };
       this._renderLassoPreview([svgPt]);
       return;
@@ -2022,7 +2103,8 @@ export class VectorEditor {
     const delta = deltaMatrix || new DOMMatrix();
     const changes = [];
 
-    for (const item of items) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
       if (applyTransform) {
         const nextStr = formatMatrix(delta.multiply(item.startMatrix));
         item.el.setAttribute("transform", nextStr);

@@ -133,6 +133,61 @@ function syncCurrentPageFromEditor({ force = false } = {}) {
   state.currentPageDirty = false;
 }
 
+async function rotateDataUrl90(dataUrl, direction = "cw") {
+  if (!dataUrl) return null;
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = reject;
+      el.src = dataUrl;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (!w || !h) return dataUrl;
+    const canvas = document.createElement("canvas");
+    canvas.width = h;
+    canvas.height = w;
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    if (direction === "ccw") {
+      ctx.translate(0, w);
+      ctx.rotate(-Math.PI / 2);
+    } else {
+      ctx.translate(h, 0);
+      ctx.rotate(Math.PI / 2);
+    }
+    ctx.drawImage(img, 0, 0);
+    ctx.restore();
+    return canvas.toDataURL("image/png");
+  } catch {
+    return dataUrl;
+  }
+}
+
+async function rotateCurrentPage(direction = "cw") {
+  editor.rotatePage(direction);
+  syncCurrentPageFromEditor({ force: true });
+  const page = getCurrentPage();
+  // Rotate comparison preview images in background so Split/Cleaned tabs stay aligned
+  const [origRot, cropRot, cleanRot] = await Promise.all([
+    page.originalDataUrl ? rotateDataUrl90(page.originalDataUrl, direction) : null,
+    page.croppedOriginalDataUrl ? rotateDataUrl90(page.croppedOriginalDataUrl, direction) : null,
+    page.cleanedDataUrl ? rotateDataUrl90(page.cleanedDataUrl, direction) : null,
+  ]);
+  if (origRot) page.originalDataUrl = origRot;
+  if (cropRot) page.croppedOriginalDataUrl = cropRot;
+  if (cleanRot) page.cleanedDataUrl = cleanRot;
+  if (state.activeView !== "svg") {
+    setView(state.activeView);
+  }
+  updateCurrentPagePanelUi();
+  if (!$("pages-drawer").classList.contains("hidden")) {
+    renderPagesDrawer();
+  }
+  showToast(direction === "ccw" ? "ページを左に90°回転しました" : "ページを右に90°回転しました");
+}
+
 function updatePageNavUi() {
   const total = state.pages.length;
   const cur = state.currentPageIndex + 1;
@@ -716,6 +771,7 @@ function renderPagesDrawer() {
         <div class="note-card-meta">${page.width}×${page.height} · ${pCount} paths</div>
         <div class="page-card-actions">
           <button type="button" class="btn-mini p-open">開く</button>
+          <button type="button" class="btn-mini p-rot" title="右に90°回転">↻</button>
           <button type="button" class="btn-mini p-up" ${idx === 0 ? "disabled" : ""}>▲</button>
           <button type="button" class="btn-mini p-down" ${idx === state.pages.length - 1 ? "disabled" : ""}>▼</button>
           <button type="button" class="btn-mini p-dup">複製</button>
@@ -731,6 +787,12 @@ function renderPagesDrawer() {
     card.querySelector(".p-open").addEventListener("click", () => {
       switchToPage(idx);
       $("pages-drawer").classList.add("hidden");
+    });
+    card.querySelector(".p-rot").addEventListener("click", async () => {
+      if (idx !== state.currentPageIndex) {
+        switchToPage(idx);
+      }
+      await rotateCurrentPage("cw");
     });
     card.querySelector(".p-up").addEventListener("click", () => {
       if (idx <= 0) return;
@@ -1413,6 +1475,8 @@ async function initApp() {
     btn.addEventListener("click", () => setView(btn.dataset.view));
   });
   $("paper-style-select").addEventListener("change", (e) => setPaperStyle(e.target.value));
+  $("btn-rotate-page-ccw").addEventListener("click", () => rotateCurrentPage("ccw"));
+  $("btn-rotate-page-cw").addEventListener("click", () => rotateCurrentPage("cw"));
   $("btn-zoom-in").addEventListener("click", () => editor.setZoom(editor.zoom * 1.2));
   $("btn-zoom-out").addEventListener("click", () => editor.setZoom(editor.zoom * 0.82));
   $("btn-zoom-reset").addEventListener("click", () => editor.setZoom(1.0));
