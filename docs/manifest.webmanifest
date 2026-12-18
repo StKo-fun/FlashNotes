@@ -1,9 +1,37 @@
 {
   "name": "FlashNotes Studio",
   "short_name": "FlashNotes",
-  "description": "ノートの影・背景・罫線を消して高精細SVGに変換し、Google Driveでフォルダ管理・マルチページ編集できるスタジオ",
+  "description": "ノートの影・背景・罫線を消して高精細SVGに変換し、オフライン＆Google Driveで管理・編集できるノートアプリ",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#0b0e14",
-  "theme_color": "#4f46e5"
+  "theme_color": "#0b0e14",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
 }

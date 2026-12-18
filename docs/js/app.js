@@ -1,8 +1,14 @@
 import { STORAGE_KEYS } from "./config.js";
 import {
   GoogleDriveStore,
+  deleteOfflineNotebook,
+  listOfflineNotebooks,
   loadActiveDraftBuffer,
+  loadOfflineFolders,
+  loadOfflineNotebook,
   saveActiveDraftBuffer,
+  saveOfflineFolders,
+  saveOfflineNotebook,
 } from "./drive_store.js";
 import { VectorEditor } from "./editor.js";
 import { exportMultiPageA4Pdf } from "./pdf_export.js";
@@ -45,10 +51,12 @@ const state = {
   pages: [createBlankPage()],
   currentPageIndex: 0,
   currentDriveFileId: null,
+  currentLocalId: null,
   currentFolderId: "UNFILED",
   activeFilterFolderId: "ALL",
   folders: [],
   notebooks: [],
+  offlineNotebooks: [],
   activeView: "svg",
   qualityMode: "high",
   engine: "vtracer",
@@ -258,6 +266,10 @@ function applyTheme(theme) {
   const isDark = theme === "dark";
   $("ico-sun").classList.toggle("hidden", !isDark);
   $("ico-moon").classList.toggle("hidden", isDark);
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", isDark ? "#0b0e14" : "#ffffff");
+  }
 }
 
 function initTheme() {
@@ -277,7 +289,8 @@ function syncPanelBackdrop() {
 }
 
 function setupResponsivePanels() {
-  if (window.innerWidth <= 1180) {
+  let wasCompact = window.innerWidth <= 1180;
+  if (wasCompact) {
     $("left-panel").classList.add("collapsed");
     $("right-panel").classList.add("collapsed");
   }
@@ -311,6 +324,12 @@ function setupResponsivePanels() {
     syncPanelBackdrop();
   });
   window.addEventListener("resize", () => {
+    const isCompact = window.innerWidth <= 1180;
+    if (isCompact && !wasCompact) {
+      $("left-panel").classList.add("collapsed");
+      $("right-panel").classList.add("collapsed");
+    }
+    wasCompact = isCompact;
     syncPanelBackdrop();
     editor.fitToScreen();
   });
@@ -863,32 +882,207 @@ function updateActiveFolderUi() {
   if (!sel.value) sel.value = "UNFILED";
 }
 
+function isOnline() {
+  return typeof navigator === "undefined" ? true : navigator.onLine !== false;
+}
+
+function ensureCurrentLocalId({ forceNew = false } = {}) {
+  if (!forceNew && state.currentLocalId) return state.currentLocalId;
+  if (!forceNew && state.currentDriveFileId) {
+    state.currentLocalId = `drive:${state.currentDriveFileId}`;
+    return state.currentLocalId;
+  }
+  state.currentLocalId = `local:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return state.currentLocalId;
+}
+
+async function refreshOfflineLibrary() {
+  const [offlineNotebooks, offlineFolders] = await Promise.all([
+    listOfflineNotebooks(),
+    loadOfflineFolders(),
+  ]);
+  state.offlineNotebooks = offlineNotebooks;
+  if (!state.folders.length && offlineFolders.length) {
+    state.folders = offlineFolders;
+    updateActiveFolderUi();
+  }
+  updateNotesCountBadge();
+}
+
+function getMergedNotebooksList() {
+  const online = isOnline() && drive.isConnected();
+  const byKey = new Map();
+
+  // First add Drive notebooks (if online & connected)
+  if (online) {
+    for (const nb of state.notebooks) {
+      byKey.set(`drive:${nb.id}`, {
+        id: nb.id,
+        driveFileId: nb.id,
+        localId: `drive:${nb.id}`,
+        title: nb.title,
+        folderId: nb.folderId,
+        pageCount: nb.pageCount || 1,
+        updatedAt: nb.updatedAt,
+        cachedOffline: false,
+        dirtySync: false,
+        source: "drive",
+      });
+    }
+  }
+
+  // Merge offline notebooks (overlaying cache/dirty status or adding local-only notebooks)
+  for (const off of state.offlineNotebooks) {
+    const driveKey = off.driveFileId ? `drive:${off.driveFileId}` : null;
+    if (driveKey && byKey.has(driveKey)) {
+      const existing = byKey.get(driveKey);
+      existing.cachedOffline = true;
+      existing.localId = off.localId;
+      existing.dirtySync = Boolean(off.dirtySync);
+      if (off.dirtySync && off.updatedAt > (existing.updatedAt || "")) {
+        existing.title = off.title;
+        existing.pageCount = off.pageCount;
+        existing.updatedAt = off.updatedAt;
+      }
+    } else {
+      byKey.set(off.localId, {
+        id: off.driveFileId || off.localId,
+        driveFileId: off.driveFileId || null,
+        localId: off.localId,
+        title: off.title,
+        folderId: off.folderId || "UNFILED",
+        pageCount: off.pageCount || 1,
+        updatedAt: off.updatedAt,
+        cachedOffline: true,
+        dirtySync: Boolean(off.dirtySync),
+        source: off.driveFileId ? "cached_drive" : "local",
+      });
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) =>
+    String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+  );
+}
+
+function updateNotesCountBadge() {
+  const merged = getMergedNotebooksList();
+  $("notes-count-badge").textContent = String(merged.length);
+}
+
+async function persistCurrentNotebookOffline({ dirtySync = true, forceNew = false } = {}) {
+  const notebookData = serializeNotebookJson();
+  const localId = ensureCurrentLocalId({ forceNew });
+  const saved = await saveOfflineNotebook({
+    localId,
+    driveFileId: forceNew ? null : state.currentDriveFileId,
+    title: notebookData.title,
+    folderId: state.currentFolderId,
+    notebookData,
+    dirtySync,
+  });
+  await refreshOfflineLibrary();
+  return saved;
+}
+
+async function syncPendingOfflineNotebooks({ silent = false } = {}) {
+  if (!isOnline() || !drive.isConnected()) return 0;
+  const offlineList = await listOfflineNotebooks();
+  const dirtyItems = offlineList.filter((item) => item.dirtySync);
+  if (!dirtyItems.length) return 0;
+
+  let syncedCount = 0;
+  updateDriveUiStatus(true);
+  try {
+    for (const item of dirtyItems) {
+      const full = await loadOfflineNotebook(item.localId);
+      if (!full?.data) continue;
+      try {
+        const saved = await drive.saveNotebook({
+          fileId: full.driveFileId || null,
+          title: full.title,
+          folderId: full.folderId,
+          notebookData: full.data,
+        });
+        const nextLocalId = `drive:${saved.id}`;
+        await saveOfflineNotebook({
+          localId: nextLocalId,
+          driveFileId: saved.id,
+          title: saved.title,
+          folderId: saved.folderId,
+          notebookData: full.data,
+          updatedAt: saved.updatedAt,
+          dirtySync: false,
+        });
+        if (item.localId !== nextLocalId) {
+          await deleteOfflineNotebook(item.localId);
+        }
+        if (state.currentLocalId === item.localId) {
+          state.currentDriveFileId = saved.id;
+          state.currentLocalId = nextLocalId;
+        }
+        syncedCount += 1;
+      } catch {
+        // Keep dirtySync=true to retry later
+      }
+    }
+    if (syncedCount > 0) {
+      await refreshOfflineLibrary();
+      await refreshDriveFoldersAndNotebooks();
+      if (!silent) {
+        showToast(`オフライン保存のノート ${syncedCount} 件を Google Drive に同期しました`);
+      }
+    }
+  } finally {
+    updateDriveUiStatus(false);
+  }
+  return syncedCount;
+}
+
 function updateDriveUiStatus(syncing = false) {
   const st = drive.getStatus();
+  const online = isOnline();
   const dot = $("drive-status-dot");
   const txt = $("drive-status-text");
   dot.classList.toggle("syncing", syncing);
-  dot.classList.toggle("connected", !syncing && st.connected);
+  dot.classList.toggle("connected", !syncing && online && st.connected);
+  dot.classList.toggle("offline", !syncing && !online);
+
+  const dirtyCount = state.offlineNotebooks.filter((n) => n.dirtySync).length;
 
   if (syncing) {
     txt.textContent = "同期中...";
+  } else if (!online) {
+    txt.textContent = dirtyCount > 0 ? `オフライン (未同期 ${dirtyCount})` : "オフライン (端末保存)";
+    $("drawer-auth-label").textContent =
+      "現在オフラインです。ノートの閲覧・編集・保存は端末内で行え、オンライン復帰時に同期できます。";
+    $("btn-drawer-connect").textContent = "オフライン中";
+    $("drive-modal-status").textContent = "オフラインモード（端末内ストレージに保存中）";
+    $("btn-modal-login").classList.toggle("hidden", st.connected);
+    $("btn-modal-logout").classList.toggle("hidden", !st.connected);
   } else if (st.connected) {
-    txt.textContent = state.currentDriveFileId ? "Drive保存済" : "Drive接続中";
+    txt.textContent =
+      dirtyCount > 0
+        ? `未同期 ${dirtyCount} 件`
+        : state.currentDriveFileId
+        ? "Drive保存済"
+        : "Drive接続中";
     $("drawer-auth-label").textContent = `接続中: ${st.userEmail || "Google Drive"} (FlashNotes フォルダ)`;
     $("btn-drawer-connect").textContent = "再接続";
     $("drive-modal-status").textContent = `接続済み (${st.userEmail || "Google Drive"})`;
     $("btn-modal-login").classList.add("hidden");
     $("btn-modal-logout").classList.remove("hidden");
   } else if (st.configured) {
-    txt.textContent = "Drive未ログイン";
-    $("drawer-auth-label").textContent = "Google Drive にログインすると保存・フォルダ整理ができます";
+    txt.textContent = state.offlineNotebooks.length ? "端末保存 (Drive未接続)" : "Drive未ログイン";
+    $("drawer-auth-label").textContent =
+      "Google Drive にログインするとクラウド同期・フォルダ整理ができます（未ログインでも端末保存可能）";
     $("btn-drawer-connect").textContent = "Drive ログイン";
     $("drive-modal-status").textContent = "クライアントID設定済み（未ログイン）";
     $("btn-modal-login").classList.remove("hidden");
     $("btn-modal-logout").classList.add("hidden");
   } else {
-    txt.textContent = "Drive未設定";
-    $("drawer-auth-label").textContent = "まず「⚙ 設定」から Google OAuth クライアントID を登録してください";
+    txt.textContent = "端末保存モード";
+    $("drawer-auth-label").textContent = "「⚙ 設定」から Google Drive 連携ができます（端末保存はそのまま利用可能）";
     $("btn-drawer-connect").textContent = "Drive 接続設定";
     $("drive-modal-status").textContent = "クライアントIDが未設定です";
     $("btn-modal-login").classList.remove("hidden");
@@ -924,16 +1118,36 @@ function scheduleDraftAndCloudSync() {
       state.draftTimer = setTimeout(scheduleDraftAttempt, 1200);
       return;
     }
-    const task = () => {
+    const task = async () => {
       if (editor.isInteracting()) {
         clearTimeout(state.draftTimer);
         state.draftTimer = setTimeout(scheduleDraftAttempt, 1200);
         return;
       }
-      saveActiveDraftBuffer({
-        notebook: serializeNotebookJson(),
+      const nb = serializeNotebookJson();
+      const hasAnyContent =
+        nb.pages.length > 1 ||
+        nb.pages.some((p) => (p.inkHtml || "").trim().length > 0) ||
+        Boolean(state.currentDriveFileId) ||
+        Boolean(state.currentLocalId);
+      if (hasAnyContent) {
+        const localId = ensureCurrentLocalId();
+        await saveOfflineNotebook({
+          localId,
+          driveFileId: state.currentDriveFileId,
+          title: nb.title,
+          folderId: state.currentFolderId,
+          notebookData: nb,
+          dirtySync: true,
+        });
+        await refreshOfflineLibrary();
+        updateDriveUiStatus();
+      }
+      await saveActiveDraftBuffer({
+        notebook: nb,
         currentPageIndex: state.currentPageIndex,
         currentDriveFileId: state.currentDriveFileId,
+        currentLocalId: state.currentLocalId,
       });
     };
     if (typeof window.requestIdleCallback === "function") {
@@ -945,7 +1159,7 @@ function scheduleDraftAndCloudSync() {
   const scheduleDraftAttempt = runIdleSave;
   state.draftTimer = setTimeout(runIdleSave, 1600);
 
-  if (drive.isConnected() && state.currentDriveFileId) {
+  if (isOnline() && drive.isConnected() && state.currentDriveFileId) {
     clearTimeout(state.cloudAutoSaveTimer);
     state.cloudAutoSaveTimer = setTimeout(() => {
       if (editor.isInteracting()) {
@@ -958,6 +1172,10 @@ function scheduleDraftAndCloudSync() {
 }
 
 async function ensureDriveConnectedInteractive() {
+  if (!isOnline()) {
+    showToast("現在オフラインです。ノートは端末内に保存・閲覧できます", 3000);
+    return false;
+  }
   if (!drive.isConfigured()) {
     openDriveSettingsModal();
     showToast("先に Google OAuth クライアントID を設定してください");
@@ -966,6 +1184,7 @@ async function ensureDriveConnectedInteractive() {
   if (!drive.isConnected()) {
     try {
       await drive.connect({ interactive: true });
+      await syncPendingOfflineNotebooks({ silent: false });
       await refreshDriveFoldersAndNotebooks();
       return true;
     } catch (err) {
@@ -981,7 +1200,9 @@ async function ensureDriveConnectedInteractive() {
 }
 
 async function refreshDriveFoldersAndNotebooks() {
-  if (!drive.isConnected()) {
+  await refreshOfflineLibrary();
+  if (!isOnline() || !drive.isConnected()) {
+    updateDriveUiStatus(false);
     renderFoldersAndNotebooksUi();
     return;
   }
@@ -993,11 +1214,15 @@ async function refreshDriveFoldersAndNotebooks() {
     ]);
     state.folders = folders;
     state.notebooks = notebooks;
-    $("notes-count-badge").textContent = String(notebooks.length);
+    await saveOfflineFolders(folders);
+    updateNotesCountBadge();
     updateActiveFolderUi();
     renderFoldersAndNotebooksUi();
   } catch (err) {
-    showToast(err?.message || "Google Drive の一覧取得に失敗しました", 3500);
+    if (isOnline()) {
+      showToast(err?.message || "Google Drive の一覧取得に失敗しました", 3500);
+    }
+    renderFoldersAndNotebooksUi();
   } finally {
     updateDriveUiStatus(false);
   }
@@ -1027,21 +1252,33 @@ function renderFoldersAndNotebooksUi() {
 
   const isCustomFolder =
     state.activeFilterFolderId !== "ALL" && state.activeFilterFolderId !== "UNFILED";
-  $("btn-rename-folder").disabled = !isCustomFolder;
-  $("btn-delete-folder").disabled = !isCustomFolder;
+  const canEditDriveFolders = isOnline() && drive.isConnected();
+  $("btn-rename-folder").disabled = !isCustomFolder || !canEditDriveFolders;
+  $("btn-delete-folder").disabled = !isCustomFolder || !canEditDriveFolders;
 
   const list = $("notes-list");
   list.innerHTML = "";
-  if (!drive.isConnected()) {
-    list.innerHTML =
-      '<p class="hint-text">上の「Drive 接続 / ログイン」から Google Drive に接続すると、クラウドフォルダとマルチページノートが表示されます。</p>';
+
+  const merged = getMergedNotebooksList();
+  updateNotesCountBadge();
+
+  if (!merged.length) {
+    if (!isOnline()) {
+      list.innerHTML =
+        '<p class="hint-text">端末に保存されたノートはまだありません。現在のノートを「保存」するとオフラインでもいつでも開けます。</p>';
+    } else if (!drive.isConnected()) {
+      list.innerHTML =
+        '<p class="hint-text">「保存」すると端末にオフライン保存されます。「Drive ログイン」すると Google Drive のフォルダやクラウドノートも同期できます。</p>';
+    } else {
+      list.innerHTML = '<p class="hint-text">保存されたノートはまだありません。</p>';
+    }
     return;
   }
 
-  const filtered = state.notebooks.filter((n) => {
+  const filtered = merged.filter((n) => {
     if (state.activeFilterFolderId === "ALL") return true;
     if (state.activeFilterFolderId === "UNFILED") {
-      return !n.folderId || n.folderId === drive.rootFolderId;
+      return !n.folderId || n.folderId === "UNFILED" || n.folderId === drive.rootFolderId;
     }
     return n.folderId === state.activeFilterFolderId;
   });
@@ -1064,8 +1301,16 @@ function renderFoldersAndNotebooksUi() {
       : "";
     const folderLabel = getFolderNameById(nb.folderId);
 
+    const statusBadge = nb.dirtySync
+      ? '<span class="badge badge-warn">未同期</span>'
+      : nb.cachedOffline
+      ? '<span class="badge badge-offline">オフライン可</span>'
+      : "";
+
     const folderOptions = [
-      `<option value="UNFILED" ${!nb.folderId || nb.folderId === drive.rootFolderId ? "selected" : ""}>未分類</option>`,
+      `<option value="UNFILED" ${
+        !nb.folderId || nb.folderId === "UNFILED" || nb.folderId === drive.rootFolderId ? "selected" : ""
+      }>未分類</option>`,
       ...state.folders.map(
         (f) => `<option value="${escapeHtml(f.id)}" ${nb.folderId === f.id ? "selected" : ""}>📁 ${escapeHtml(f.name)}</option>`
       ),
@@ -1074,7 +1319,7 @@ function renderFoldersAndNotebooksUi() {
     card.innerHTML = `
       <div class="note-card-top">
         <span class="note-card-title">${escapeHtml(nb.title)}</span>
-        <span class="badge">${nb.pageCount || 1} P</span>
+        <div class="note-card-badges">${statusBadge}<span class="badge">${nb.pageCount || 1} P</span></div>
       </div>
       <div class="note-card-meta">📁 ${escapeHtml(folderLabel)} · 更新 ${dateStr}</div>
       <div class="note-card-actions">
@@ -1084,13 +1329,40 @@ function renderFoldersAndNotebooksUi() {
       </div>
     `;
 
-    card.querySelector(".open-nb-btn").addEventListener("click", () => loadNotebookFromDrive(nb.id));
+    card.querySelector(".open-nb-btn").addEventListener("click", () => {
+      if (nb.driveFileId && isOnline() && drive.isConnected() && !nb.dirtySync) {
+        loadNotebookFromDrive(nb.driveFileId);
+      } else if (nb.cachedOffline) {
+        loadNotebookFromOffline(nb.localId);
+      } else if (nb.driveFileId) {
+        loadNotebookFromDrive(nb.driveFileId);
+      }
+    });
     card.querySelector(".move-folder-sel").addEventListener("change", async (e) => {
       const destId = e.target.value;
       updateDriveUiStatus(true);
       try {
-        await drive.moveNotebook(nb.id, destId);
-        if (state.currentDriveFileId === nb.id) {
+        if (nb.driveFileId && isOnline() && drive.isConnected()) {
+          await drive.moveNotebook(nb.driveFileId, destId);
+        }
+        if (nb.cachedOffline) {
+          const full = await loadOfflineNotebook(nb.localId);
+          if (full?.data) {
+            await saveOfflineNotebook({
+              localId: full.localId,
+              driveFileId: full.driveFileId,
+              title: full.title,
+              folderId: destId,
+              notebookData: full.data,
+              updatedAt: new Date().toISOString(),
+              dirtySync: !(nb.driveFileId && isOnline() && drive.isConnected()),
+            });
+          }
+        }
+        if (
+          (nb.driveFileId && state.currentDriveFileId === nb.driveFileId) ||
+          (nb.localId && state.currentLocalId === nb.localId)
+        ) {
           state.currentFolderId = destId;
           updateActiveFolderUi();
         }
@@ -1105,10 +1377,20 @@ function renderFoldersAndNotebooksUi() {
     card.querySelector(".del-nb-btn").addEventListener("click", async () => {
       updateDriveUiStatus(true);
       try {
-        await drive.deleteNotebook(nb.id);
-        if (state.currentDriveFileId === nb.id) state.currentDriveFileId = null;
+        if (nb.driveFileId && isOnline() && drive.isConnected()) {
+          await drive.deleteNotebook(nb.driveFileId);
+        }
+        if (nb.localId) {
+          await deleteOfflineNotebook(nb.localId);
+        }
+        if (nb.driveFileId && state.currentDriveFileId === nb.driveFileId) state.currentDriveFileId = null;
+        if (nb.localId && state.currentLocalId === nb.localId) state.currentLocalId = null;
         await refreshDriveFoldersAndNotebooks();
-        showToast("Google Drive のゴミ箱へ移動しました");
+        showToast(
+          nb.driveFileId && isOnline() && drive.isConnected()
+            ? "Google Drive のゴミ箱と端末キャッシュから削除しました"
+            : "端末に保存されたノートを削除しました"
+        );
       } catch (err) {
         showToast(err?.message || "削除に失敗しました");
       } finally {
@@ -1120,42 +1402,9 @@ function renderFoldersAndNotebooksUi() {
   }
 }
 
-async function saveCurrentNotebookToDrive({ forceNew = false, silent = false } = {}) {
-  if (!silent) {
-    const ok = await ensureDriveConnectedInteractive();
-    if (!ok) return;
-  } else if (!drive.isConnected()) {
-    return;
-  }
-
-  const notebookData = serializeNotebookJson();
-  updateDriveUiStatus(true);
-  try {
-    const saved = await drive.saveNotebook({
-      fileId: forceNew ? null : state.currentDriveFileId,
-      title: notebookData.title,
-      folderId: state.currentFolderId,
-      notebookData,
-    });
-    state.currentDriveFileId = saved.id;
-    await refreshDriveFoldersAndNotebooks();
-    if (!silent) {
-      showToast(`Google Drive に保存しました (${saved.pageCount} ページ)`);
-    }
-  } catch (err) {
-    if (!silent) showToast(err?.message || "Google Drive 保存に失敗しました", 3500);
-  } finally {
-    updateDriveUiStatus(false);
-  }
-}
-
-async function loadNotebookFromDrive(fileId) {
-  if (!(await ensureDriveConnectedInteractive())) return;
-  updateDriveUiStatus(true);
-  try {
-    const loaded = await drive.loadNotebook(fileId);
-    const data = loaded.data || {};
-    const pagesRaw = Array.isArray(data.pages) && data.pages.length
+function applyLoadedNotebookToState({ data, driveFileId = null, localId = null, folderId = "UNFILED" }) {
+  const pagesRaw =
+    Array.isArray(data.pages) && data.pages.length
       ? data.pages
       : [
           {
@@ -1167,25 +1416,154 @@ async function loadNotebookFromDrive(fileId) {
           },
         ];
 
-    state.pages = pagesRaw.map((p, idx) => ({
-      ...createBlankPage(p.width || 1200, p.height || 900, p.paperStyle || "white"),
-      id: p.id || `pg-${idx + 1}`,
-      title: p.title || `ページ ${idx + 1}`,
-      engine: p.engine || "drawn",
-      inkHtml: p.inkHtml || "",
-      history: [p.inkHtml || ""],
-      historyIdx: 0,
-      colors: p.colors || [],
-    }));
-    state.currentDriveFileId = loaded.fileId;
-    state.currentFolderId = loaded.folderId || "UNFILED";
-    state.heroDismissed = true;
-    $("note-title-input").value = data.title || "無題のノート";
-    updateActiveFolderUi();
-    switchToPage(0, { saveCurrent: false });
-    $("notes-drawer").classList.add("hidden");
+  state.pages = pagesRaw.map((p, idx) => ({
+    ...createBlankPage(p.width || 1200, p.height || 900, p.paperStyle || "white"),
+    id: p.id || `pg-${idx + 1}`,
+    title: p.title || `ページ ${idx + 1}`,
+    engine: p.engine || "drawn",
+    inkHtml: p.inkHtml || "",
+    history: [p.inkHtml || ""],
+    historyIdx: 0,
+    colors: p.colors || [],
+  }));
+  state.currentDriveFileId = driveFileId || null;
+  state.currentLocalId = localId || (driveFileId ? `drive:${driveFileId}` : null);
+  state.currentFolderId = folderId || "UNFILED";
+  state.heroDismissed = true;
+  $("note-title-input").value = data.title || "無題のノート";
+  updateActiveFolderUi();
+  switchToPage(0, { saveCurrent: false });
+  $("notes-drawer").classList.add("hidden");
+  saveActiveDraftBuffer({
+    notebook: serializeNotebookJson(),
+    currentPageIndex: 0,
+    currentDriveFileId: state.currentDriveFileId,
+    currentLocalId: state.currentLocalId,
+  });
+}
+
+async function saveCurrentNotebookToDrive({ forceNew = false, silent = false } = {}) {
+  const notebookData = serializeNotebookJson();
+  // Always persist to local IndexedDB first so offline edits are never lost
+  const prevLocalId = forceNew ? null : state.currentLocalId;
+  const localRecord = await persistCurrentNotebookOffline({ dirtySync: true, forceNew });
+
+  if (!isOnline()) {
+    updateDriveUiStatus(false);
+    renderFoldersAndNotebooksUi();
+    if (!silent) {
+      showToast(`オフラインで端末に保存しました (${notebookData.pages.length} ページ)`);
+    }
+    return;
+  }
+
+  if (!silent && !drive.isConnected()) {
+    const ok = await ensureDriveConnectedInteractive();
+    if (!ok) {
+      updateDriveUiStatus(false);
+      renderFoldersAndNotebooksUi();
+      showToast(`端末に保存しました (${notebookData.pages.length} ページ・Drive未ログイン)`);
+      return;
+    }
+  } else if (!drive.isConnected()) {
+    return;
+  }
+
+  updateDriveUiStatus(true);
+  try {
+    const saved = await drive.saveNotebook({
+      fileId: forceNew ? null : state.currentDriveFileId,
+      title: notebookData.title,
+      folderId: state.currentFolderId,
+      notebookData,
+    });
+    const nextLocalId = `drive:${saved.id}`;
+    state.currentDriveFileId = saved.id;
+    state.currentLocalId = nextLocalId;
+    await saveOfflineNotebook({
+      localId: nextLocalId,
+      driveFileId: saved.id,
+      title: saved.title,
+      folderId: saved.folderId,
+      notebookData,
+      updatedAt: saved.updatedAt,
+      dirtySync: false,
+    });
+    if (localRecord?.localId && localRecord.localId !== nextLocalId) {
+      await deleteOfflineNotebook(localRecord.localId);
+    } else if (prevLocalId && prevLocalId !== nextLocalId && prevLocalId.startsWith("local:")) {
+      await deleteOfflineNotebook(prevLocalId);
+    }
+    await refreshDriveFoldersAndNotebooks();
+    if (!silent) {
+      showToast(`Google Drive と端末に保存しました (${saved.pageCount} ページ)`);
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast("端末に保存しました（Google Drive 同期は後ほど再試行されます）", 3500);
+    }
+  } finally {
+    updateDriveUiStatus(false);
+  }
+}
+
+async function loadNotebookFromOffline(localId) {
+  const cached = await loadOfflineNotebook(localId);
+  if (!cached?.data) {
+    showToast("端末内に保存データが見つかりませんでした");
+    return;
+  }
+  applyLoadedNotebookToState({
+    data: cached.data,
+    driveFileId: cached.driveFileId || null,
+    localId: cached.localId,
+    folderId: cached.folderId || "UNFILED",
+  });
+  updateDriveUiStatus(false);
+  showToast(`「${cached.title || "ノート"}」(${state.pages.length} ページ) を端末から開きました`);
+}
+
+async function loadNotebookFromDrive(fileId) {
+  if (!isOnline() || !drive.isConnected()) {
+    const cached = await loadOfflineNotebook(`drive:${fileId}`);
+    if (cached?.data) {
+      await loadNotebookFromOffline(`drive:${fileId}`);
+      return;
+    }
+    if (!isOnline()) {
+      showToast("このノートは未キャッシュのため、オンライン時に一度開くとオフライン対応になります", 3800);
+      return;
+    }
+    if (!(await ensureDriveConnectedInteractive())) return;
+  }
+  updateDriveUiStatus(true);
+  try {
+    const loaded = await drive.loadNotebook(fileId);
+    const data = loaded.data || {};
+    const localId = `drive:${loaded.fileId}`;
+    await saveOfflineNotebook({
+      localId,
+      driveFileId: loaded.fileId,
+      title: data.title || "無題のノート",
+      folderId: loaded.folderId || "UNFILED",
+      notebookData: data,
+      updatedAt: loaded.updatedAt || new Date().toISOString(),
+      dirtySync: false,
+    });
+    await refreshOfflineLibrary();
+    applyLoadedNotebookToState({
+      data,
+      driveFileId: loaded.fileId,
+      localId,
+      folderId: loaded.folderId || "UNFILED",
+    });
     showToast(`「${data.title || "ノート"}」(${state.pages.length} ページ) を開きました`);
   } catch (err) {
+    const cached = await loadOfflineNotebook(`drive:${fileId}`);
+    if (cached?.data) {
+      await loadNotebookFromOffline(`drive:${fileId}`);
+      return;
+    }
     showToast(err?.message || "Google Drive からの読み込みに失敗しました", 3500);
   } finally {
     updateDriveUiStatus(false);
@@ -1701,7 +2079,11 @@ async function initApp() {
   });
 
   $("btn-drive-status").addEventListener("click", async () => {
-    if (!drive.isConfigured()) {
+    if (!isOnline()) {
+      await refreshOfflineLibrary();
+      renderFoldersAndNotebooksUi();
+      $("notes-drawer").classList.remove("hidden");
+    } else if (!drive.isConfigured()) {
       openDriveSettingsModal();
     } else if (!drive.isConnected()) {
       await ensureDriveConnectedInteractive();
@@ -1715,6 +2097,7 @@ async function initApp() {
   $("btn-save-new-note").addEventListener("click", () => saveCurrentNotebookToDrive({ forceNew: true }));
   $("btn-new-blank-notebook").addEventListener("click", () => {
     state.currentDriveFileId = null;
+    state.currentLocalId = null;
     state.pages = [createBlankPage(1200, 900, "white")];
     state.currentPageIndex = 0;
     state.heroDismissed = true;
@@ -1723,10 +2106,11 @@ async function initApp() {
     $("notes-drawer").classList.add("hidden");
     showToast("新しい白紙ノートを開始しました");
   });
-  $("btn-open-notes").addEventListener("click", () => {
+  $("btn-open-notes").addEventListener("click", async () => {
+    await refreshOfflineLibrary();
     renderFoldersAndNotebooksUi();
     $("notes-drawer").classList.remove("hidden");
-    if (drive.isConnected()) refreshDriveFoldersAndNotebooks();
+    if (isOnline() && drive.isConnected()) refreshDriveFoldersAndNotebooks();
   });
   $("btn-close-notes").addEventListener("click", () => $("notes-drawer").classList.add("hidden"));
   document.querySelectorAll("[data-close-drawer]").forEach((el) => {
@@ -1822,6 +2206,15 @@ async function initApp() {
     showToast("共有URLをコピーしました");
   });
 
+  // Register Service Worker for full iPad/Mobile/Desktop offline PWA support
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+
+  // Load cached offline notebooks & folders immediately (works 100% offline)
+  await refreshOfflineLibrary();
+  updateDriveUiStatus();
+
   // Restore draft buffer if user was editing before OAuth redirect / reload
   const draft = await loadActiveDraftBuffer();
   if (draft?.notebook?.pages?.length) {
@@ -1839,6 +2232,7 @@ async function initApp() {
         colors: p.colors || [],
       }));
       state.currentDriveFileId = draft.currentDriveFileId || null;
+      state.currentLocalId = draft.currentLocalId || (draft.currentDriveFileId ? `drive:${draft.currentDriveFileId}` : null);
       state.currentFolderId = nb.folderId || "UNFILED";
       state.heroDismissed = true;
       $("note-title-input").value = nb.title || "無題のノート";
@@ -1849,13 +2243,33 @@ async function initApp() {
 
   updateEmptyHeroVisibility();
 
+  // Online/offline transition handlers + automatic sync on reconnect
+  window.addEventListener("offline", () => {
+    updateDriveUiStatus(false);
+    renderFoldersAndNotebooksUi();
+    showToast("オフラインモードに切り替えました（編集・保存は端末内に自動保存されます）", 3200);
+  });
+  window.addEventListener("online", async () => {
+    updateDriveUiStatus(false);
+    if (drive.isConfigured() && !drive.isConnected()) {
+      await drive.trySilentConnect().catch(() => {});
+    }
+    if (drive.isConnected()) {
+      await syncPendingOfflineNotebooks({ silent: false });
+      await refreshDriveFoldersAndNotebooks();
+    } else {
+      renderFoldersAndNotebooksUi();
+    }
+  });
+
   // Attempt silent auto-login (restores valid cached token or refreshes via GIS without consent prompt)
-  if (drive.isConfigured()) {
+  if (isOnline() && drive.isConfigured()) {
     drive
       .trySilentConnect()
-      .then((ok) => {
+      .then(async (ok) => {
         if (ok) {
           updateDriveUiStatus();
+          await syncPendingOfflineNotebooks({ silent: false });
           return refreshDriveFoldersAndNotebooks();
         }
       })
@@ -1864,11 +2278,14 @@ async function initApp() {
 
   // Silently refresh token when returning to the tab after sleep/background
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && drive.isConfigured() && !drive.isConnected()) {
+    if (!document.hidden && isOnline() && drive.isConfigured() && !drive.isConnected()) {
       drive
         .trySilentConnect()
-        .then((ok) => {
-          if (ok) updateDriveUiStatus();
+        .then(async (ok) => {
+          if (ok) {
+            updateDriveUiStatus();
+            await syncPendingOfflineNotebooks({ silent: true });
+          }
         })
         .catch(() => {});
     }

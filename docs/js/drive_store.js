@@ -16,7 +16,10 @@ import {
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 const DRAFT_DB_NAME = "flashnotes_cloud_draft_db";
+const DRAFT_DB_VERSION = 2;
 const DRAFT_STORE = "drafts";
+const OFFLINE_NOTEBOOKS_STORE = "notebooks";
+const OFFLINE_META_STORE = "meta";
 
 function sanitizeFilename(name) {
   return String(name || "無題のノート")
@@ -29,7 +32,7 @@ function escapeQueryVal(val) {
   return String(val).replaceAll("\\", "\\\\").replaceAll("'", "\\'");
 }
 
-/* ---------------- IndexedDB Draft Buffer (Pre-Sign-In Recovery Only) ---------------- */
+/* ---------------- IndexedDB Draft & Offline Notebook Library ---------------- */
 
 function openDraftDb() {
   return new Promise((resolve, reject) => {
@@ -37,11 +40,17 @@ function openDraftDb() {
       resolve(null);
       return;
     }
-    const req = indexedDB.open(DRAFT_DB_NAME, 1);
+    const req = indexedDB.open(DRAFT_DB_NAME, DRAFT_DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(DRAFT_STORE)) {
         db.createObjectStore(DRAFT_STORE);
+      }
+      if (!db.objectStoreNames.contains(OFFLINE_NOTEBOOKS_STORE)) {
+        db.createObjectStore(OFFLINE_NOTEBOOKS_STORE, { keyPath: "localId" });
+      }
+      if (!db.objectStoreNames.contains(OFFLINE_META_STORE)) {
+        db.createObjectStore(OFFLINE_META_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -76,6 +85,135 @@ export async function loadActiveDraftBuffer() {
     });
   } catch {
     return null;
+  }
+}
+
+export async function saveOfflineNotebook({
+  localId,
+  driveFileId = null,
+  title,
+  folderId = "UNFILED",
+  notebookData,
+  updatedAt = new Date().toISOString(),
+  dirtySync = false,
+}) {
+  try {
+    const db = await openDraftDb();
+    if (!db) return null;
+    const id = localId || (driveFileId ? `drive:${driveFileId}` : `local:${Date.now().toString(36)}`);
+    const cleanTitle = sanitizeFilename(title || notebookData?.title || "無題のノート");
+    const pageCount = Array.isArray(notebookData?.pages) ? notebookData.pages.length : 1;
+    const record = {
+      localId: id,
+      driveFileId: driveFileId || null,
+      title: cleanTitle,
+      folderId: folderId || "UNFILED",
+      pageCount,
+      updatedAt,
+      dirtySync: Boolean(dirtySync),
+      data: {
+        ...notebookData,
+        version: 2,
+        title: cleanTitle,
+        folderId: folderId || "UNFILED",
+        updatedAt,
+      },
+    };
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_NOTEBOOKS_STORE, "readwrite");
+      tx.objectStore(OFFLINE_NOTEBOOKS_STORE).put(record);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export async function listOfflineNotebooks() {
+  try {
+    const db = await openDraftDb();
+    if (!db) return [];
+    const items = await new Promise((resolve) => {
+      const tx = db.transaction(OFFLINE_NOTEBOOKS_STORE, "readonly");
+      const req = tx.objectStore(OFFLINE_NOTEBOOKS_STORE).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+    return items
+      .map((item) => ({
+        localId: item.localId,
+        driveFileId: item.driveFileId || null,
+        title: item.title || item.data?.title || "無題のノート",
+        folderId: item.folderId || "UNFILED",
+        pageCount: item.pageCount || item.data?.pages?.length || 1,
+        updatedAt: item.updatedAt || item.data?.updatedAt || "",
+        dirtySync: Boolean(item.dirtySync),
+      }))
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  } catch {
+    return [];
+  }
+}
+
+export async function loadOfflineNotebook(localId) {
+  try {
+    const db = await openDraftDb();
+    if (!db || !localId) return null;
+    return await new Promise((resolve) => {
+      const tx = db.transaction(OFFLINE_NOTEBOOKS_STORE, "readonly");
+      const req = tx.objectStore(OFFLINE_NOTEBOOKS_STORE).get(localId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteOfflineNotebook(localId) {
+  try {
+    const db = await openDraftDb();
+    if (!db || !localId) return;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_NOTEBOOKS_STORE, "readwrite");
+      tx.objectStore(OFFLINE_NOTEBOOKS_STORE).delete(localId);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function saveOfflineFolders(folders) {
+  try {
+    const db = await openDraftDb();
+    if (!db) return;
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_META_STORE, "readwrite");
+      tx.objectStore(OFFLINE_META_STORE).put(Array.isArray(folders) ? folders : [], "folders");
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function loadOfflineFolders() {
+  try {
+    const db = await openDraftDb();
+    if (!db) return [];
+    return await new Promise((resolve) => {
+      const tx = db.transaction(OFFLINE_META_STORE, "readonly");
+      const req = tx.objectStore(OFFLINE_META_STORE).get("folders");
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -224,6 +362,9 @@ export class GoogleDriveStore {
   }
 
   async _waitForGis(timeoutMs = 6000) {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      throw new Error("現在オフラインのため Google Drive には接続できません。ノートは端末に保存されます。");
+    }
     const start = Date.now();
     while (!window.google?.accounts?.oauth2) {
       if (Date.now() - start > timeoutMs) {

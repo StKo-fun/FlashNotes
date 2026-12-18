@@ -61,6 +61,7 @@ body {
   height: 100%;
   width: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   font-family: "Inter", "Noto Sans JP", -apple-system, BlinkMacSystemFont, "Yu Gothic UI", sans-serif;
   background: var(--bg-stage);
   color: var(--text);
@@ -129,14 +130,16 @@ a {
   display: flex;
   flex-direction: column;
   height: 100dvh;
+  min-height: -webkit-fill-available;
   width: 100vw;
   overflow: hidden;
+  background: var(--bg-stage);
 }
 
-/* ---------------- Top Studio Bar ---------------- */
+/* ---------------- Top Studio Bar (iPadOS / iOS Safe-Area Ready) ---------------- */
 
 .topbar {
-  min-height: 54px;
+  min-height: calc(54px + env(safe-area-inset-top, 0px));
   flex-shrink: 0;
   background: var(--surface);
   backdrop-filter: blur(18px);
@@ -146,7 +149,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 12px;
+  padding: calc(7px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 7px max(12px, env(safe-area-inset-left, 0px));
   z-index: 30;
 }
 
@@ -166,13 +169,21 @@ a {
 }
 
 .brand-mark {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: 9px;
-  background: linear-gradient(135deg, var(--primary), var(--accent));
   box-shadow: 0 4px 12px var(--primary-glow);
   display: grid;
   place-items: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.brand-icon-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
 }
 
 .brand-text h1 {
@@ -341,6 +352,11 @@ a {
 .status-dot.syncing {
   background: var(--accent);
   animation: pulse 1s ease-in-out infinite;
+}
+
+.status-dot.offline {
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
 }
 
 @keyframes pulse {
@@ -529,7 +545,7 @@ a {
 .panel-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 12px 14px 28px;
+  padding: 12px 14px calc(28px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -836,7 +852,7 @@ input[type="color"] {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 10px;
-  padding: 6px 12px;
+  padding: 6px max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
   z-index: 10;
 }
 
@@ -1556,7 +1572,7 @@ input[type="color"] {
 .modal {
   align-items: center;
   justify-content: center;
-  padding: 14px;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
 }
 
 .drawer-backdrop,
@@ -1576,7 +1592,7 @@ input[type="color"] {
   z-index: 1;
   display: flex;
   flex-direction: column;
-  padding: 16px;
+  padding: calc(16px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) 16px;
   gap: 12px;
   box-shadow: var(--shadow-md);
 }
@@ -1712,6 +1728,25 @@ input[type="color"] {
   font-weight: 700;
   font-size: 13.5px;
   word-break: break-word;
+}
+
+.note-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.badge-warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: var(--warning);
+}
+
+.badge-offline {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: var(--accent);
 }
 
 .note-card-meta {
@@ -1943,7 +1978,7 @@ input[type="color"] {
 
 .toast {
   position: fixed;
-  bottom: 118px;
+  bottom: calc(max(12px, env(safe-area-inset-bottom, 0px)) + 106px);
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100vw - 24px);
@@ -2002,7 +2037,7 @@ input[type="color"] {
 @media (max-width: 640px) {
   .topbar {
     flex-wrap: wrap;
-    padding: 6px 8px;
+    padding: calc(7px + env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) 7px max(8px, env(safe-area-inset-left, 0px));
     gap: 5px;
   }
   .topbar-left {

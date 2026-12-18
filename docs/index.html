@@ -7,8 +7,13 @@
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="FlashNotes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0b0e14" />
   <title>FlashNotes Studio — Cloud Vector Notebook</title>
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -29,17 +34,12 @@
         </button>
 
         <div class="brand">
-          <span class="brand-mark">
-            <svg viewBox="0 0 24 24" class="ico-brand">
-              <path d="M12 19l7-7 3 3-7 7-3-3z"/>
-              <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/>
-              <path d="M2 2l7.586 7.586"/>
-              <circle cx="11" cy="11" r="2"/>
-            </svg>
+          <span class="brand-mark" aria-hidden="true">
+            <img src="./icons/icon.svg" alt="FlashNotes" class="brand-icon-img" />
           </span>
           <div class="brand-text">
-            <h1>FlashNotes <span class="studio-tag">DRIVE</span></h1>
-            <span class="brand-sub">Multi-Page Vector Studio</span>
+            <h1>FlashNotes <span class="studio-tag">NOTE</span></h1>
+            <span class="brand-sub">Offline &amp; Drive Vector Studio</span>
           </div>
         </div>
 
